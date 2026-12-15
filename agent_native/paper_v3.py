@@ -10,7 +10,7 @@ import btc_cli as core
 import btc_v2 as v2
 
 STEP=300000
-CONFIG={"initial_usdt":10000.0,"risk_fraction":0.01,"leverage":3.0,
+CONFIG={"initial_usdt":10000.0,"risk_fraction":0.01,"max_leverage":10.0,
         "max_margin_fraction":0.5,"fee_rate":0.0005,"slippage_rate":0.0002,
         "qty_step_btc":0.0001,"maintenance_proxy_rate":0.005,
         "fee_basis":"OKX published Lv1 taker example 0.05%; all fills taker",
@@ -26,18 +26,23 @@ def numeric(x):
 def config_checked(c):
     c=dict(c)
     for k,lo,hi in (("initial_usdt",1,1e9),("risk_fraction",.0001,.1),
-                    ("leverage",1,10),("max_margin_fraction",.01,1),
+                    ("max_leverage",1,100),("max_margin_fraction",.01,1),
                     ("fee_rate",0,.01),("slippage_rate",0,.01),
                     ("qty_step_btc",.000001,1),("maintenance_proxy_rate",0,.1)):
         if not lo<=numeric(c[k])<=hi:raise ValueError("invalid config "+k)
-    if c["maintenance_proxy_rate"]>=1/c["leverage"]:
+    if c["maintenance_proxy_rate"]>=1/c["max_leverage"]:
         raise ValueError("invalid maintenance proxy")
     return c
 
 
-def validate_plan(plan,side,hours):
+def validate_plan(plan,side,hours,c=CONFIG):
     # Reuse the tested geometry and legacy trigger checks; new market-at-open
     # trigger is geometry-checked via a copy, not by modifying original plan.
+    leverage=numeric(plan["leverage"])
+    if type(plan["leverage"]) is not int or not 1<=leverage<=c["max_leverage"]:
+        raise ValueError("plan leverage must be integer within configured research limits")
+    if not v2.nonempty(plan.get("leverage_reason")):
+        raise ValueError("leverage choice requires reason")
     p=dict(plan)
     if p["trigger"]["type"]=="next_open":
         p["trigger"]={"type":"midpoint_touch"}
@@ -69,7 +74,7 @@ def validate_plan(plan,side,hours):
 
 
 def plan_rr(plan,side,c=CONFIG):
-    validate_plan(plan,side,1)
+    validate_plan(plan,side,1,c)
     s=1 if side=="long" else -1
     e=mean(plan["entry"]);stop=plan["stop"]
     risk=abs(e-stop)
@@ -165,11 +170,12 @@ def replay(records,rows,asof,config=CONFIG,extra_funding=()):
         entry=raw*(1+side*c["slippage_rate"])
         stop=plan["stop"];stop_exec=stop*(1-side*c["slippage_rate"])
         risk_per_btc=side*(entry-stop_exec)+c["fee_rate"]*(entry+stop_exec)
-        liq_proxy=entry*(1-side*(1/c["leverage"]-c["maintenance_proxy_rate"]))
+        leverage=plan["leverage"]
+        liq_proxy=entry*(1-side*(1/leverage-c["maintenance_proxy_rate"]))
         if cash<=0 or risk_per_btc<=0 or side*(stop-liq_proxy)<=0 or any(side*(t["price"]-entry)<=0 for t in plan["targets"]):
             end_pending("sizing_rejected",ts);return False
         risk_budget=cash*c["risk_fraction"]
-        cap=cash*c["max_margin_fraction"]/(entry/c["leverage"]+entry*c["fee_rate"])
+        cap=cash*c["max_margin_fraction"]/(entry/leverage+entry*c["fee_rate"])
         qty=math.floor(min(risk_budget/risk_per_btc,cap)/c["qty_step_btc"]+1e-12)*c["qty_step_btc"]
         if qty<=0:
             end_pending("sizing_rejected",ts);return False
@@ -186,11 +192,11 @@ def replay(records,rows,asof,config=CONFIG,extra_funding=()):
         active={"id":q["id"],"issued_at_ms":q["issued_at_ms"],"expiry_ms":q["expiry_ms"],
                 "side":q["side"],"sign":side,"entry":entry,"raw_entry":raw,"entry_ts":ts,
                 "initial_stop":stop,"stop":stop,"liquidation_proxy":liq_proxy,"qty_btc":qty,"remaining":qty,
-                "initial_margin_usdt":qty*entry/c["leverage"],"planned_risk_usdt":qty*risk_per_btc,
+                "leverage":leverage,"leverage_reason":plan["leverage_reason"],"initial_margin_usdt":qty*entry/leverage,"planned_risk_usdt":qty*risk_per_btc,
                 "targets":allocations,"stop_policy":plan["stop_policy"],"gross_usdt":0.0,"fees_usdt":fee,
                 "funding_usdt":0.0,"mfe_pct":0.0,"mae_pct":0.0,"best_price":entry,
                 "entry_known_at_open":known_open}
-        event("fill",ts,id=q["id"],entry=entry,qty_btc=qty,fee_usdt=fee,margin_usdt=active["initial_margin_usdt"],risk_usdt=active["planned_risk_usdt"])
+        event("fill",ts,id=q["id"],entry=entry,qty_btc=qty,fee_usdt=fee,margin_usdt=active["initial_margin_usdt"],risk_usdt=active["planned_risk_usdt"],leverage=leverage)
         pending=None
         return True
     def accept(rec,ts,open_px):
@@ -213,7 +219,7 @@ def replay(records,rows,asof,config=CONFIG,extra_funding=()):
             event("blocked_existing_position_or_order",ts,id=ident);return
         if cash<=0:
             event("blocked_nonpositive_equity",ts,id=ident);return
-        plan=r["plan"];validate_plan(plan,r["direction"],r["horizon_hours"])
+        plan=r["plan"];validate_plan(plan,r["direction"],r["horizon_hours"],c)
         pending={"id":ident,"side":r["direction"],"sign":1 if r["direction"]=="long" else -1,
                  "plan":plan,"issued_at_ms":rec["issued_at_ms"],"expiry_ms":rec["issued_at_ms"]+r["horizon_hours"]*3600000,
                  "touched":False,"confirmed":False,"waited":0}
@@ -303,7 +309,7 @@ def replay(records,rows,asof,config=CONFIG,extra_funding=()):
     # No execution using a partial/future bar. Recent records are queued.
     queued=[{"id":core.digest(r),"issued_at_ms":r["issued_at_ms"],"action":r["report"]["paper_action"]} for r in records[i:]]
     eq=mark(last_mark) if last_mark is not None else cash
-    reserved=active["remaining"]*active["entry"]/c["leverage"] if active else 0
+    reserved=active["remaining"]*active["entry"]/active["leverage"] if active else 0
     open_pnl=eq-cash
     wins=sum(t["net_usdt"]>0 for t in trades)
     return {"protocol":"paper-v3.0","asof_ms":asof,"config":c,"initial_usdt":c["initial_usdt"],
@@ -318,9 +324,9 @@ def replay(records,rows,asof,config=CONFIG,extra_funding=()):
 
 
 def self_test():
-    def rec(ts,action="new_plan",side="long",policy="breakeven_after_tp1",ref=None):
+    def rec(ts,action="new_plan",side="long",policy="breakeven_after_tp1",ref=None,leverage=3):
         p={"entry":[99,101],"stop":95,"t1":105,"targets":[{"price":105,"fraction":.5},{"price":110,"fraction":.25},{"price":115,"fraction":.25}],
-           "trigger":{"type":"next_open"},"stop_policy":{"type":policy}}
+           "trigger":{"type":"next_open"},"stop_policy":{"type":policy},"leverage":leverage,"leverage_reason":"synthetic fixture"}
         return {"schema":3,"instrument":core.INST,"issued_at_ms":ts,"report":{"direction":side,"paper_action":action,"paper_reference":ref,"horizon_hours":1,"plan":p if action in ("new_plan","replace_pending") else None}}
     a=rec(0)
     rows=[[0,100,106,99,105,1],[STEP,105,111,104,110,1],[2*STEP,110,116,109,115,1]]
@@ -332,6 +338,14 @@ def self_test():
     assert y["event_counts"]["ambiguous_stop_target_stop_first"]==1
     z=replay([a],rows[:1],STEP)
     assert z["active"]["remaining"]<z["active"]["qty_btc"] and z["active"]["stop"]>z["active"]["entry"]
+    low=replay([rec(0,leverage=1)],rows[:1],STEP)["active"]
+    high=replay([rec(0,leverage=5)],rows[:1],STEP)["active"]
+    assert low["leverage"]==1 and high["leverage"]==5
+    assert abs(low["qty_btc"]-high["qty_btc"])<1e-10
+    assert abs(low["initial_margin_usdt"]/high["initial_margin_usdt"]-5)<1e-9
+    try:validate_plan(rec(0,leverage=11)["report"]["plan"],"long",1)
+    except ValueError:pass
+    else:raise AssertionError("accepted leverage outside cap")
     b=rec(STEP)
     z=replay([a,b],rows[:2],2*STEP)
     assert z["event_counts"]["blocked_existing_position_or_order"]==1
