@@ -16,3 +16,4 @@ jobs:
           python3 -m compileall -q agent_native
           python3 agent_native/btc_v2.py self-test
           python3 agent_native/hourly_review.py self-test
+          python3 agent_native/shadow_features.py --self-test
