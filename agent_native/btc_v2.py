@@ -156,6 +156,19 @@ def check_plan(plan,side,horizon):
             "gross_rr_range":sorted(sign*(target-e)/(sign*(e-stop)) for e in (lo,hi))}
 
 
+def check_next_hour(exp):
+    if not isinstance(exp,dict) or exp.get("direction") not in DIRECTIONS:
+        raise ValueError("invalid next_hour direction")
+    if "neutral_band_pct" in exp and number(exp["neutral_band_pct"])!=0.1:
+        raise ValueError("fixed hourly neutral band is 0.1 percent")
+    if exp.get("close_range") is not None:
+        lo,hi=map(price,exp["close_range"])
+        if lo>hi:
+            raise ValueError("invalid next_hour close_range")
+    if not nonempty(exp.get("reason")):
+        raise ValueError("next_hour reason required")
+
+
 def validate(report,snap,check_age=True):
     if snap.get("instrument")!=core.INST or snap.get("mode")!="live" or not snap.get("ready"):
         raise ValueError("ready live BTC snapshot required")
@@ -190,6 +203,8 @@ def validate(report,snap,check_age=True):
         h=view["horizon_hours"]
         if not isinstance(h,int) or isinstance(h,bool) or not 1<=h<=72:
             raise ValueError("invalid horizon")
+        if view.get("next_hour") is not None:
+            check_next_hour(view["next_hour"])
         plan=view.get("plan")
         if plan is None:
             if side in ("long","short") and not nonempty(view.get("no_plan_reason")):
@@ -199,6 +214,15 @@ def validate(report,snap,check_age=True):
             metrics[name]=check_plan(plan,side,h)
         else:
             raise ValueError("neutral/unavailable cannot have a plan")
+    outlook=report.get("timeframe_outlook")
+    if outlook is not None:
+        if set(outlook)!=set(("1h","4h","24h")):
+            raise ValueError("timeframe outlook must have 1h, 4h, 24h")
+        for horizon,view in outlook.items():
+            if view.get("direction") not in DIRECTIONS or not nonempty(view.get("reason")):
+                raise ValueError("invalid timeframe outlook")
+        if report.get("next_hour") and outlook["1h"]["direction"]!=report["next_hour"]["direction"]:
+            raise ValueError("1h outlook must match next_hour")
     return metrics
 
 
@@ -402,6 +426,12 @@ def render(rec,detail=False):
     for k in core.ROLES:
         v=r["views"][k]
         lines.append("| "+" | ".join([LABELS[k],DIRECTIONS[v["direction"]],*plan_cells(v,m[k])])+" |")
+    if r.get("timeframe_outlook"):
+        lines+=["","**시간축:** "+" / ".join(h+" "+DIRECTIONS[r["timeframe_outlook"][h]["direction"]] for h in ("1h","4h","24h"))]
+    if r.get("next_hour"):
+        exp=r["next_hour"]
+        span=exp.get("close_range")
+        lines.append("**다음 1시간 전망:** "+DIRECTIONS[exp["direction"]]+(" · 예상 종가 "+fmt(span[0])+"–"+fmt(span[1]) if span else "")+" · "+cell(exp["reason"]))
     lines+=["","**기법별 진입 조건 (계획 있는 경우)**"]
     for k in core.ROLES:
         v=r["views"][k]
@@ -465,6 +495,13 @@ def summary(documents):
 def self_test():
     core.self_test()
     cross.self_test()
+    check_next_hour({"direction":"short","close_range":[90,100],"reason":"fixture"})
+    try:
+        check_next_hour({"direction":"short","neutral_band_pct":10,"reason":"fixture"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("variable hourly neutral band accepted")
     base={"direction":"short","horizon_hours":1,"plan":{"entry":[100,110],"stop":120,"t1":75,
           "trigger":{"type":"close_confirm","zone":[100,112],"close_level":108},
           "pre_entry_invalidation":{"op":"above","level":115},"costs":{"entry_bps":5,"exit_bps":5,"basis":"synthetic"}}}
