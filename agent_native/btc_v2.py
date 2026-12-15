@@ -8,6 +8,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from statistics import mean
 import btc_cli as core
+import cross_venue as cross
 
 VERSION="2.0"
 STEP=300000
@@ -33,6 +34,8 @@ def packet(snap,role):
     out["ticker"]=snap.get("derivatives",{}).get("ticker")
     if role=="derivatives":
         out["derivatives"]=snap.get("derivatives",{})
+        if "cross_venue" in snap:
+            out["cross_venue"]=snap["cross_venue"]
         out["frames"]={tf:{k:v[k] for k in ("closed_at","close","recent_ohlcv") if k in v}
                        for tf,v in snap["frames"].items() if tf in ("1h","4h","1d")}
     else:
@@ -90,6 +93,8 @@ def brief(snap):
                     for h in (1,4,24,72) if rows[-1]["ts"]-h*3600000 in by}
             result["sample_range"]={k:[min(r[k] for r in rows),max(r[k] for r in rows)] for k in fields}
         out["derivatives"][key]=result
+    if "cross_venue" in snap:
+        out["cross_venue"]=snap["cross_venue"]
     return out
 
 
@@ -160,6 +165,8 @@ def validate(report,snap,check_age=True):
             raise ValueError("snapshot older than 15m; refresh rather than relabel old forecast")
     if report.get("input_profile","full") not in ("full","brief-v1","brief-v1+full"):
         raise ValueError("unknown input profile")
+    if report.get("cross_venue_profile","not_recorded") not in ("not_recorded","none","available","partial"):
+        raise ValueError("unknown cross-venue profile")
     if report.get("analysis_version")!=VERSION:
         raise ValueError("analysis_version must be "+VERSION)
     if set(report["views"])!=set(core.ROLES):
@@ -282,6 +289,9 @@ def evaluate_plan(view,issued,rows,asof):
 
 
 def save(report,snap,root):
+    report=dict(report)
+    cv=snap.get("cross_venue")
+    report["cross_venue_profile"]=("partial" if cv["errors"] or any(x.get("field_errors") for x in cv["rows"]) else "available") if cv and cv["requested"] else "none"
     metrics=validate(report,snap)
     issued=core.now_ms()
     rec={"schema":2,"analysis_version":VERSION,"instrument":core.INST,"issued_at_ms":issued,
@@ -332,6 +342,7 @@ def evaluate_record(rec,asof,rows=None):
         rows=core.fetch_evaluation_candles(proxy,asof) if any(v["direction"] in ("long","short") for v in views.values()) else []
     return {"schema":2,"analysis_version":rec["analysis_version"],"record_sha256":core.digest(rec),
             "input_profile":report.get("input_profile","full"),
+            "cross_venue_profile":report.get("cross_venue_profile","not_recorded"),
             "evaluated_at_ms":asof,"data_source":"offline supplied or OKX closed 5m (see CLI metadata)",
             "outcomes":{k:{**evaluate_plan(v,rec["issued_at_ms"],rows,asof),
                           "direction_outcome":directional_outcome(v,rec["issued_at_ms"],rows,asof)} for k,v in views.items()}}
@@ -399,6 +410,17 @@ def render(rec,detail=False):
     lines+=["","**핵심 위험**: "+(" / ".join(r["risks"]) if r["risks"] else "보고된 항목 없음"),
             "**반대 시나리오**: "+r["counter_scenario"],
             "", "R:R은 중간값 기준 비용 전 수치. 점수는 승률이 아님. 각 기법은 동일 가격 데이터에 의존할 수 있음."]
+    cv=snap.get("cross_venue")
+    if cv and cv["requested"]:
+        ok=[r["venue"] for r in cv["rows"] if r["venue"]!="okx"]
+        missing=[f"{k}({v['status']})" for k,v in cv["errors"].items()]
+        partial=[r["venue"] for r in cv["rows"] if r.get("field_errors")]
+        lines+=["",f"**거래소 교차검증:** OKX 기준 · 외부 응답 {len(ok)}/{len(cv['requested'])}곳"
+                +(" · 누락 "+", ".join(missing) if missing else "")
+                +(" · 일부 필드 누락 "+", ".join(partial) if partial else "")]
+        groups=cv["summary"]["price_groups"]
+        if groups["perp_USDT_last"].get("range_bps") is not None:
+            lines.append(f"USDT 선물 최근 체결가 괴리 {groups['perp_USDT_last']['range_bps']:.1f}bp (출처 시각 확인된 표본만)")
     if detail:
         lines+=["","## 상세 근거"]
         for k,v in [("combined",r)]+list(r["views"].items()):
@@ -423,7 +445,7 @@ def summary(documents):
             raise ValueError("duplicate record outcome: "+key)
         seen.add(key)
         for name,out in doc["outcomes"].items():
-            group=groups.setdefault((doc["analysis_version"],doc.get("input_profile","full"),name),{"status":Counter(),"direction":Counter(),"gross":[],"adjusted":[]})
+            group=groups.setdefault((doc["analysis_version"],doc.get("input_profile","full"),doc.get("cross_venue_profile","not_recorded"),name),{"status":Counter(),"direction":Counter(),"gross":[],"adjusted":[]})
             group["status"][out["status"]]+=1
             group["direction"][out.get("direction_outcome",{}).get("status","unavailable")]+=1
             if "gross_r" in out:
@@ -431,9 +453,9 @@ def summary(documents):
             if "fee_slippage_adjusted_r" in out:
                 group["adjusted"].append(out["fee_slippage_adjusted_r"])
     result={}
-    for (ver,profile,name),g in groups.items():
+    for (ver,profile,venue_profile,name),g in groups.items():
         n=len(g["gross"])
-        result[f"{ver}/{profile}/{name}"]={"counts":dict(g["status"]),"direction_counts":dict(g["direction"]),"resolved_r_count":n,
+        result[f"{ver}/{profile}/{venue_profile}/{name}"]={"counts":dict(g["status"]),"direction_counts":dict(g["direction"]),"resolved_r_count":n,
             "mean_gross_r":mean(g["gross"]) if n else None,
             "mean_fee_slippage_adjusted_r":mean(g["adjusted"]) if g["adjusted"] else None,
             "cost_assumption_count":len(g["adjusted"]),"calibration":"insufficient_sample" if n<100 else "descriptive_only"}
@@ -442,6 +464,7 @@ def summary(documents):
 
 def self_test():
     core.self_test()
+    cross.self_test()
     base={"direction":"short","horizon_hours":1,"plan":{"entry":[100,110],"stop":120,"t1":75,
           "trigger":{"type":"close_confirm","zone":[100,112],"close_level":108},
           "pre_entry_invalidation":{"op":"above","level":115},"costs":{"entry_bps":5,"exit_bps":5,"basis":"synthetic"}}}
@@ -482,7 +505,7 @@ def main():
     sub=p.add_subparsers(dest="cmd",required=True)
     sub.add_parser("self-test")
     b=sub.add_parser("brief");b.add_argument("--snapshot",required=True)
-    s=sub.add_parser("snapshot");s.add_argument("--out",required=True)
+    s=sub.add_parser("snapshot");s.add_argument("--out",required=True);s.add_argument("--venues",nargs="*",choices=cross.VENUES,default=list(cross.VENUES),help="External venues; empty --venues disables them")
     q=sub.add_parser("packet");q.add_argument("--snapshot",required=True);q.add_argument("--role",choices=core.ROLES,required=True)
     r=sub.add_parser("record");r.add_argument("--snapshot",required=True);r.add_argument("--report",required=True);r.add_argument("--dir",default="local_agent_records")
     d=sub.add_parser("render");d.add_argument("--record",required=True);d.add_argument("--detail",action="store_true")
@@ -491,8 +514,13 @@ def main():
     args=p.parse_args()
     if args.cmd=="self-test": self_test()
     elif args.cmd=="snapshot":
-        doc=core.snapshot();write_new(args.out,doc)
-        print(json.dumps({"ready":doc["ready"],"errors":doc["errors"],"path":args.out},ensure_ascii=False))
+        doc=core.snapshot()
+        if doc["ready"] and args.venues:
+            doc["cross_venue"]=cross.collect(doc,tuple(dict.fromkeys(args.venues)))
+        write_new(args.out,doc)
+        print(json.dumps({"ready":doc["ready"],"errors":doc["errors"],"path":args.out,
+                          "cross_venue_errors":doc.get("cross_venue",{}).get("errors",{}),
+                          "cross_venue_count":len(doc.get("cross_venue",{}).get("rows",[]))},ensure_ascii=False))
         return 0 if doc["ready"] else 2
     elif args.cmd=="brief":
         print(json.dumps(brief(core.read(args.snapshot)),ensure_ascii=False,separators=(",",":"),allow_nan=False))
