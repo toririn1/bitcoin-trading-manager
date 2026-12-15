@@ -217,20 +217,48 @@ def save_report(report,snap,root):
     return str(path)
 
 
+def fetch_evaluation_candles(record, asof):
+    step = 300000
+    issued = record["issued_at_ms"]
+    first = ((issued + step - 1) // step) * step
+    end = min(asof, issued + record["report"]["horizon_hours"] * 3600000)
+    cursor = (end // step) * step
+    found = {}
+    for _ in range(12):  # 72h = at most 864 bars; 100 per page
+        if cursor <= first:
+            break
+        raw = get("/api/v5/market/history-candles", instId=INST, bar="5m", limit=100, after=cursor)
+        batch = parse_candles(raw, step, end)
+        if not batch:
+            raise ValueError("empty closed history page")
+        earlier = min(r[0] for r in batch)
+        if earlier >= cursor:
+            raise ValueError("history pagination did not advance")
+        for r in batch:
+            if first <= r[0] and r[0] + step <= end:
+                if r[0] in found and found[r[0]] != r:
+                    raise ValueError("conflicting history candle")
+                found[r[0]] = r
+        cursor = earlier
+    return [found[t] for t in sorted(found)]
+
+
 def evaluate(record,rows,step,asof):
     # Fixed midpoint limit, no extrapolation across missing or partial bars.
     report=record["report"]
     if report["direction"]=="neutral":
         return {"status":"neutral"}
     issued=record["issued_at_ms"]
+    if asof < issued:
+        raise ValueError("evaluation before issue")
     expiry=issued+report["horizon_hours"]*3600000
     first=((issued+step-1)//step)*step
     end=min(expiry,asof)
     data=[r for r in rows if r[0]>=first and r[0]+step<=end]
     if [r[0] for r in data] != list(range(first,end-step+1,step)):
         return {"status":"data_gap"}
-    if first!=issued and not data:
-        return {"status":"pending_partial_interval"}
+    if not data:
+        return {"status":"expired_without_full_bar" if asof>=expiry else "pending_partial_interval"}
     sign=1 if report["direction"]=="long" else -1
     entry=mean(report["entry"])
     stop,target=report["stop"],report["t1"]
@@ -300,8 +328,8 @@ def main():
     r.add_argument("--dir",default="local_agent_records")
     e=sub.add_parser("evaluate")
     e.add_argument("--record",required=True)
-    e.add_argument("--candles",required=True,help="JSON array of complete UTC 5m OHLCV rows from same instrument")
-    e.add_argument("--asof-ms",required=True,type=int)
+    e.add_argument("--candles",help="Optional offline JSON array of complete UTC 5m OHLCV rows from same instrument")
+    e.add_argument("--asof-ms",type=int,help="Defaults to current UTC time")
     sub.add_parser("self-test")
     a=p.parse_args()
     if a.cmd=="self-test":
@@ -315,7 +343,18 @@ def main():
     elif a.cmd=="record":
         print(save_report(read(a.report),read(a.snapshot),a.dir))
     elif a.cmd=="evaluate":
-        print(json.dumps(evaluate(read(a.record),read(a.candles),300000,a.asof_ms)))
+        rec=read(a.record)
+        if rec.get("instrument")!=INST or digest(rec["snapshot"])!=rec.get("snapshot_sha256"):
+            raise ValueError("invalid record provenance")
+        asof=now_ms() if a.asof_ms is None else a.asof_ms
+        if asof>now_ms():
+            raise ValueError("future evaluation time")
+        rows=read(a.candles) if a.candles else ([] if rec["report"]["direction"]=="neutral" else fetch_evaluation_candles(rec,asof))
+        result=evaluate(rec,rows,300000,asof)
+        result.update({"model":"midpoint touch, starts next full 5m bar, no costs",
+                       "data_source":"user-supplied offline candles" if a.candles else "OKX public REST",
+                       "evaluated_at_ms":asof})
+        print(json.dumps(result,allow_nan=False))
     return 0
 
 
