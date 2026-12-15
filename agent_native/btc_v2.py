@@ -45,6 +45,54 @@ def packet(snap,role):
     return out
 
 
+def brief(snap):
+    """Shared compact factual input; full role packets remain available."""
+    out={k:snap.get(k) for k in ("instrument","asof_ms","ready","errors","clock")}
+    out.update(version=VERSION,input_profile="brief-v1",
+               note="Selected facts; request full role packet when evidence is insufficient. Not six independent model calls.")
+    out["ticker"]=snap.get("derivatives",{}).get("ticker")
+    out["frames"]={}
+    for tf,v in snap["frames"].items():
+        frame={k:v[k] for k in ("closed_at","count","close","range20","ema200_warmup_bars","warmup_warning") if k in v}
+        for k in ("rsi14","atr14","volume_ratio_20"):
+            if k in v:
+                frame[k]=round(v[k],4) if v[k] is not None else None
+        if "ema" in v:
+            frame["ema"]={k:round(x,4) for k,x in v["ema"].items()}
+        for k in ("rsi_recent","macd_hist_recent"):
+            if k in v:
+                frame[k]=[round(x,4) for x in v[k][-8:]]
+        # Keep the original confirmed pivot price and confirmation time.
+        frame["pivots"]=[[p["ts"],p["confirmed_at"],p["type"],p["price"],round(p["rsi"],3)] for p in v.get("confirmed_pivots",[])]
+        frame["gaps"]=[[g["ts"],g["side"],*g["zone"],g["touched"],g["fully_filled"]] for g in v.get("three_candle_gaps",[]) if not g["fully_filled"]]
+        frame["ohlcv"]=v.get("recent_ohlcv",[])[-10:]
+        out["frames"][tf]=frame
+    out["columns"]={"pivots":["open_ms","confirmed_ms","type","price","rsi"],
+                    "gaps":["open_ms","side","low","high","touched","fully_filled"],
+                    "ohlcv":["open_ms","open","high","low","close","volume_base"]}
+    ds=snap.get("derivatives",{})
+    out["derivatives"]={k:ds[k] for k in ("open_interest","funding") if k in ds}
+    for key in ("oi_history","funding_history","long_short_history"):
+        if key not in ds:
+            continue
+        src=ds[key]
+        rows=src["rows"]
+        fields=src["fields"]
+        result={k:src[k] for k in ("instrument","period_ms","fields","oi_btc_change_pct","note") if k in src}
+        result["count"]=len(rows)
+        if rows:
+            result["latest"]=rows[-1]
+            result["oldest_ts"]=rows[0]["ts"]
+            result["recent"]=[[r["ts"],*[r[k] for k in fields]] for r in rows[-8:]]
+            if src["period_ms"]:
+                by={r["ts"]:r for r in rows}
+                result["exact_hour_offsets"]={str(h):by[rows[-1]["ts"]-h*3600000]
+                    for h in (1,4,24,72) if rows[-1]["ts"]-h*3600000 in by}
+            result["sample_range"]={k:[min(r[k] for r in rows),max(r[k] for r in rows)] for k in fields}
+        out["derivatives"][key]=result
+    return out
+
+
 def nonempty(value):
     return isinstance(value,str) and bool(value.strip())
 
@@ -110,6 +158,8 @@ def validate(report,snap,check_age=True):
         age=core.now_ms()-snap.get("local_asof_ms",snap["asof_ms"])
         if not 0<=age<=900000:
             raise ValueError("snapshot older than 15m; refresh rather than relabel old forecast")
+    if report.get("input_profile","full") not in ("full","brief-v1","brief-v1+full"):
+        raise ValueError("unknown input profile")
     if report.get("analysis_version")!=VERSION:
         raise ValueError("analysis_version must be "+VERSION)
     if set(report["views"])!=set(core.ROLES):
@@ -409,6 +459,15 @@ def self_test():
     flatbars=[[i*STEP,100,101,99,100,1] for i in range(12)]
     assert directional_outcome(base,0,flatbars,12*STEP)["status"]=="flat"
     assert directional_outcome(base,0,flatbars[:-1],12*STEP)["status"]=="data_gap"
+    fixture={"instrument":core.INST,"ready":True,"asof_ms":300*STEP,"errors":{},"clock":{},
+             "frames":{"5m":core.features([[i*STEP,100,102,98,100,2] for i in range(300)],STEP,300*STEP)},
+             "derivatives":{"ticker":{"last":"100"}}}
+    compact=brief(fixture)
+    assert compact["frames"]["5m"]["close"]==100
+    assert len(compact["frames"]["5m"]["ohlcv"])==10
+    assert len(compact["frames"]["5m"]["rsi_recent"])==8
+    assert compact["input_profile"]=="brief-v1"
+    assert len(core.canonical(compact))<sum(len(core.canonical(packet(fixture,r))) for r in core.ROLES)
     print("agent v2 self-test passed")
 
 
@@ -421,6 +480,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     sub=p.add_subparsers(dest="cmd",required=True)
     sub.add_parser("self-test")
+    b=sub.add_parser("brief");b.add_argument("--snapshot",required=True)
     s=sub.add_parser("snapshot");s.add_argument("--out",required=True)
     q=sub.add_parser("packet");q.add_argument("--snapshot",required=True);q.add_argument("--role",choices=core.ROLES,required=True)
     r=sub.add_parser("record");r.add_argument("--snapshot",required=True);r.add_argument("--report",required=True);r.add_argument("--dir",default="local_agent_records")
@@ -433,6 +493,8 @@ def main():
         doc=core.snapshot();write_new(args.out,doc)
         print(json.dumps({"ready":doc["ready"],"errors":doc["errors"],"path":args.out},ensure_ascii=False))
         return 0 if doc["ready"] else 2
+    elif args.cmd=="brief":
+        print(json.dumps(brief(core.read(args.snapshot)),ensure_ascii=False,separators=(",",":"),allow_nan=False))
     elif args.cmd=="packet":
         print(json.dumps(packet(core.read(args.snapshot),args.role),ensure_ascii=False,allow_nan=False))
     elif args.cmd=="record":
