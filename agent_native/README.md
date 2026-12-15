@@ -331,3 +331,18 @@ lineage sidecars and status normalization, not automatic model training or
 a complete hypothesis-group-adjusted statistical evaluator. Remaining:
 cache/incremental collection, Gate/Bitget additional data, full group-aware
 statistics, simple-rule baseline tests, and authorized external data intake.
+
+### Hourly scorecard
+
+```sh
+python agent_native/hourly_review.py scorecard local_agent_records/review-*.json
+```
+
+Complete due 1h checkpoints from earlier records as well as reviewing the
+immediately preceding analysis; scheduling jitter may leave the latest
+forecast a few minutes short of its 1h cutoff. Do not mark that one complete
+early. The scorecard chooses the earliest valid completed observation per
+record, rejects conflicting completed paths, and shows counts by role,
+close-range coverage, and matched performance against a simple baseline
+(repeat the last closed 1h candle's direction with the same neutral band).
+This is descriptive, not group-adjusted; no automated weight changes.
