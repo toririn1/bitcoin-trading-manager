@@ -1,0 +1,172 @@
+"""V3 immutable forecast workflow. No model API, accounts or orders."""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+import btc_cli as core
+import btc_v2 as v2
+import paper_v3 as paper
+import score_v3 as scoring
+import render_v3 as renderer
+
+VERSION="3.0"
+ROLES=tuple(core.ROLES)
+STEP=paper.STEP
+
+def need(x,name):
+    if not isinstance(x,str) or not x.strip():raise ValueError("missing "+name)
+
+def validate_view(v):
+    v2.check_next_hour(v["next_hour"])
+    if v["direction"] not in v2.DIRECTIONS:raise ValueError("direction")
+    if not 0<=v2.number(v["score"])<=100:raise ValueError("score")
+    if type(v["horizon_hours"]) is not int or not 1<=v["horizon_hours"]<=72:raise ValueError("horizon")
+    if not isinstance(v["evidence"],list) or not v["evidence"]:raise ValueError("evidence")
+    for x in v["evidence"]:need(x,"evidence")
+    need(v["invalidation"],"invalidation")
+    if v.get("plan") is None:need(v["no_plan_reason"],"no_plan_reason")
+    else:
+        if v["direction"] not in ("long","short"):raise ValueError("directional plan required")
+        paper.validate_plan(v["plan"],v["direction"],v["horizon_hours"])
+
+def snapshot_check(snap,now):
+    if snap.get("instrument")!=core.INST or not snap.get("ready") or snap.get("mode")!="live":raise ValueError("live ready snapshot required")
+    if not 0<=now-snap.get("local_asof_ms",snap["asof_ms"])<=900000:raise ValueError("stale snapshot")
+    if "ticker" not in snap["derivatives"]:raise ValueError("ticker required")
+
+def freeze(snap,role,view,now):
+    snapshot_check(snap,now)
+    if role not in ROLES:raise ValueError("role")
+    validate_view(view)
+    return {"schema":"v3-role","version":VERSION,"snapshot_sha256":core.digest(snap),"role":role,
+            "frozen_at_ms":now,"view":view}
+
+def assemble(snap,roles,combined,now,config=paper.CONFIG):
+    snapshot_check(snap,now)
+    config=paper.config_checked(config)
+    if len(roles)!=len(ROLES) or {r["role"] for r in roles}!=set(ROLES):raise ValueError("six distinct roles required")
+    digest=core.digest(snap)
+    for r in roles:
+        if r["schema"]!="v3-role" or r["version"]!=VERSION or r["snapshot_sha256"]!=digest or not snap.get("local_asof_ms",snap["asof_ms"])<=r["frozen_at_ms"]<=now:raise ValueError("role snapshot/time mismatch")
+        validate_view(r["view"])
+    if "views" in combined:raise ValueError("combined must not rewrite frozen views")
+    validate_view(combined)
+    outlook=combined["timeframe_outlook"]
+    if set(outlook)!=set(("1h","4h","24h")):raise ValueError("three outlooks required")
+    for x in outlook.values():
+        if x["direction"] not in v2.DIRECTIONS:raise ValueError("outlook direction")
+        need(x["reason"],"outlook reason")
+    if outlook["1h"]["direction"]!=combined["next_hour"]["direction"]:raise ValueError("hourly outlook mismatch")
+    need(combined["counter_scenario"],"counter_scenario")
+    if not isinstance(combined["risks"],list):raise ValueError("risks list")
+    for x in combined["risks"]:need(x,"risk")
+    action=combined["paper_action"]
+    if action not in paper.ACTIONS:raise ValueError("paper action")
+    # A research plan and account execution permission are independent.
+    if action in ("new_plan","replace_pending") and combined.get("plan") is None:raise ValueError("paper action requires a plan")
+    if action in ("replace_pending","cancel_pending","exit_open"):
+        ref=combined.get("paper_reference")
+        if not isinstance(ref,str) or len(ref)!=64 or any(ch not in "0123456789abcdef" for ch in ref):raise ValueError("explicit paper reference required")
+    return {"schema":3,"analysis_version":VERSION,"instrument":core.INST,"issued_at_ms":now,
+            "snapshot":snap,"snapshot_sha256":digest,"role_artifacts":roles,
+            "role_sha256":{r["role"]:core.digest(r) for r in roles},
+            "report":{**combined,"views":{r["role"]:r["view"] for r in roles}},"account_config":config,
+            "note":"Frozen roles preserve content and sequence; not proof of isolated model contexts."}
+
+def verify(r):
+    if r.get("schema")!=3 or r.get("analysis_version")!=VERSION:raise ValueError("version")
+    combined={k:v for k,v in r["report"].items() if k!="views"}
+    rebuilt=assemble(r["snapshot"],r["role_artifacts"],combined,r["issued_at_ms"],r["account_config"])
+    if core.digest(rebuilt)!=core.digest(r):raise ValueError("record integrity mismatch")
+
+def save(r,root):
+    root=Path(root);root.mkdir(parents=True,exist_ok=True)
+    path=root/(core.digest(r)+".json")
+    v2.write_new(path,r);return path
+
+def load_records(root):
+    records=[]
+    for path in sorted(Path(root).glob("*.json")):
+        r=core.read(path);verify(r)
+        if path.stem!=core.digest(r):raise ValueError("filename digest mismatch")
+        records.append(r)
+    records.sort(key=lambda r:r["issued_at_ms"])
+    if not records:raise ValueError("no V3 records")
+    if any(core.digest(r["account_config"])!=core.digest(records[0]["account_config"]) for r in records):raise ValueError("account config changed")
+    return records
+
+def cache_bars(path,start,asof):
+    path=Path(path);first=((start+STEP-1)//STEP)*STEP;end=(asof//STEP)*STEP
+    old=core.read(path) if path.exists() else []
+    if old:
+        if old[0][0]!=first or old[-1][0]+STEP>end:raise ValueError("cache origin/cutoff mismatch")
+        paper.checked_bars(old,start,old[-1][0]+STEP)
+        rows=old+paper.fetch_bars(old[-1][0]+STEP,asof)
+    else:rows=paper.fetch_bars(start,asof)
+    paper.checked_bars(rows,start,asof)
+    path.parent.mkdir(parents=True,exist_ok=True);tmp=path.with_suffix(path.suffix+".tmp")
+    with tmp.open("w",encoding="utf-8") as f:
+        json.dump(rows,f,allow_nan=False,separators=(",",":"));f.flush();os.fsync(f.fileno())
+    os.replace(tmp,path);return rows
+
+def evaluate(records,bars,asof,funding=()):
+    rs=[r for r in records if r["issued_at_ms"]<=asof]
+    if not rs:raise ValueError("no issued records")
+    return {"schema":"v3-evaluation","asof_ms":asof,"record_ids":[core.digest(r) for r in rs],
+            "account":paper.replay(rs,bars,asof,rs[0]["account_config"],funding),"scorecard":scoring.scorecard(rs,bars,asof)}
+
+def self_test():
+    paper.self_test()
+    ts=300*STEP
+    snap={"instrument":core.INST,"ready":True,"mode":"live","asof_ms":ts,"local_asof_ms":ts,
+          "derivatives":{"ticker":{"last":"100","source_ts":ts}},"frames":{"1h":{"closed_at":ts,"recent_ohlcv":[[0,100,102,98,100,1]],"atr14":3}}}
+    view={"direction":"long","score":55,"horizon_hours":1,"evidence":["fixture"],"invalidation":"fixture","next_hour":{"direction":"long","close_range":[100,105],"reason":"fixture"},"plan":None,"no_plan_reason":"fixture"}
+    roles=[freeze(snap,k,view,ts) for k in ROLES]
+    c={**view,"paper_action":"wait","timeframe_outlook":{k:{"direction":"long","reason":"fixture"} for k in ("1h","4h","24h")},"counter_scenario":"fixture","risks":[]}
+    r=assemble(snap,roles,c,ts);verify(r)
+    assert len(r["report"]["views"])==6 and "| 기법 |" in renderer.render(r)
+    bars=[[ts+i*STEP,100,103,99,102,1] for i in range(12)]
+    x=evaluate([r],bars,ts+scoring.HOUR)["scorecard"]
+    assert x["all"]["combined"]["correct"]==1 and x["all"]["combined"]["range"]["hits"]==1
+    assert scoring.checkpoint(r,bars,ts+STEP)["status"]=="pending"
+    assert scoring.checkpoint(r,bars[1:],ts+scoring.HOUR)["status"]=="data_gap"
+    import copy
+    bad=copy.deepcopy(r);bad["report"]["views"]["trend"]["score"]=1
+    try:verify(bad)
+    except ValueError:pass
+    else:raise AssertionError("tampered role accepted")
+    print("agent v3 self-test passed")
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);sub=ap.add_subparsers(dest="cmd",required=True)
+    sub.add_parser("self-test")
+    f=sub.add_parser("freeze");f.add_argument("--snapshot",required=True);f.add_argument("--role",required=True,choices=ROLES);f.add_argument("--view",required=True);f.add_argument("--out",required=True)
+    a=sub.add_parser("assemble");a.add_argument("--snapshot",required=True);a.add_argument("--roles",nargs="+",required=True);a.add_argument("--combined",required=True);a.add_argument("--dir",required=True);a.add_argument("--config")
+    e=sub.add_parser("evaluate");e.add_argument("--dir",required=True);e.add_argument("--candles");e.add_argument("--cache");e.add_argument("--funding");e.add_argument("--asof-ms",type=int);e.add_argument("--out",required=True)
+    g=sub.add_parser("render");g.add_argument("--record",required=True);g.add_argument("--evaluation")
+    args=ap.parse_args()
+    if args.cmd=="self-test":self_test()
+    elif args.cmd=="freeze":v2.write_new(args.out,freeze(core.read(args.snapshot),args.role,core.read(args.view),core.now_ms()))
+    elif args.cmd=="assemble":
+        rec=assemble(core.read(args.snapshot),[core.read(x) for x in args.roles],core.read(args.combined),core.now_ms(),core.read(args.config) if args.config else paper.CONFIG)
+        print(save(rec,args.dir))
+    elif args.cmd=="evaluate":
+        rs=load_records(args.dir);asof=args.asof_ms if args.asof_ms is not None else core.now_ms()
+        if asof>core.now_ms():raise ValueError("future evaluation")
+        if args.candles and args.cache:raise ValueError("choose offline candles or live cache")
+        rs=[r for r in rs if r["issued_at_ms"]<=asof]
+        if not rs:raise ValueError("no issued records")
+        bars=core.read(args.candles) if args.candles else cache_bars(args.cache,rs[0]["issued_at_ms"],asof) if args.cache else paper.fetch_bars(rs[0]["issued_at_ms"],asof)
+        out=evaluate(rs,bars,asof,core.read(args.funding) if args.funding else [])
+        out["data_source"]="offline supplied" if args.candles else "OKX public 5m"
+        v2.write_new(args.out,out)
+        print(json.dumps({"equity":out["account"]["equity_usdt"],"status_counts":out["scorecard"]["status_counts"]},ensure_ascii=False))
+    elif args.cmd=="render":
+        rec=core.read(args.record);verify(rec);e=core.read(args.evaluation) if args.evaluation else {}
+        if e and core.digest(rec) not in e["record_ids"]:raise ValueError("evaluation does not include record")
+        print(renderer.render(rec,e.get("account"),e.get("scorecard")))
+if __name__=="__main__":
+    try:main()
+    except (ValueError,KeyError,OSError,TypeError) as exc:
+        print(str(exc),file=sys.stderr);sys.exit(2)
