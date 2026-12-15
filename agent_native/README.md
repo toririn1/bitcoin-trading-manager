@@ -157,3 +157,37 @@ can still be evaluated under old midpoint-only semantics; not pooled with v2.
 - V2 self-test exists but runtime verification pending. Cost-aware replay is
   partial, funding and full execution semantics still missing. No scheduler,
   no existing observer integration, no live trading or account permissions.
+
+## Low-context recurring operation (brief-v1)
+
+For scheduled analysis, start with the shared factual digest:
+```sh
+python agent_native/btc_v2.py brief --snapshot btc-snapshot.json
+```
+This avoids repeating the same OHLCV and pivots across six packets. It retains
+all selected confirmed pivots (prices unrounded), unfilled gap candidates,
+recent 10 bars per timeframe, rounded indicators, and compact derivative
+history with exact available 1/4/24/72h comparisons. Timestamps are UTC ms.
+It is intentionally lossy: inspect the full role-specific packet when a
+setup requires more context, particularly wave counts or volume structure.
+Do not infer unsupported facts from omitted rows.
+
+Set report.input_profile to "brief-v1" when using only the digest,
+"brief-v1+full" when escalating to any full packet, or "full" for full input.
+Evaluation summaries separate these profiles. Do not claim equivalent
+analysis quality without matched tests.
+
+Suggested operation: retain the existing collection schedule; start one
+full analytical research pass every 6 hours as an experiment, with additional
+user-requested runs. If the host supports inexpensive code-only checks, check
+active hypotheses hourly and notify only on meaningful state changes; code
+must not reinterpret the market on its own. A closed-bar check is delayed
+and is not a live stop-loss or execution alert. Do not start, stop or modify
+existing schedules without the user's approval.
+
+Log run timestamp, input profile, bytes read, wall time, available usage
+meter before/after, and any separate Work/Codex usage. A meter rounded to
+whole percentages cannot measure a single small job precisely. Track
+weekly cumulative consumption including unrelated jobs, and disclose the
+confounding. Never infer exact token cost from input bytes. Preserve the
+existing weekly/monthly research until the user explicitly changes it.
