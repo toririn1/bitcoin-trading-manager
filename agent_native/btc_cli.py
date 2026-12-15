@@ -125,18 +125,96 @@ def features(rows, step, asof):
             "recent_ohlcv":rows[-24:]}
 
 
+def clock_offset():
+    start=now_ms()
+    remote=int(get("/api/v5/public/time")[0]["ts"])
+    end=now_ms()
+    if end-start>5000 or abs(remote-(start+end)//2)>120000:
+        raise ValueError("clock measurement unreliable")
+    return remote-(start+end)//2, end-start
+
+
+def candle_history(bar,step,asof):
+    rows=parse_candles(get("/api/v5/market/candles",instId=INST,bar=bar,limit=300),step,asof)
+    # Additional pages improve EMA200 convergence; failure remains explicit.
+    warning=None
+    for _ in range(3):
+        if len(rows)>=550:
+            break
+        try:
+            older=parse_candles(get("/api/v5/market/history-candles",instId=INST,bar=bar,limit=100,after=rows[0][0]),step,asof)
+            older=[r for r in older if r[0]<rows[0][0]]
+            if not older or older[-1][0]+step!=rows[0][0]:
+                raise ValueError("history gap or no older candles")
+            rows=older+rows
+        except Exception as exc:
+            warning=str(exc)
+            break
+    return rows,warning
+
+
+def history_rows(kind,asof):
+    base="/api/v5/rubik/stat/contracts/"
+    if kind=="funding_history":
+        raw=get("/api/v5/public/funding-rate-history",instId=INST,limit=40)
+        items=[{"ts":int(r["fundingTime"]),"realized_rate":finite(r["realizedRate"])} for r in raw if r.get("realizedRate") not in ("",None) and r.get("instId")==INST]
+        fields=["realized_rate"]
+        period=None
+    elif kind=="oi_history":
+        raw=get(base+"open-interest-history",instId=INST,period="1H",limit=100)
+        items=[{"ts":int(r[0]),"contracts":finite(r[1]),"btc":finite(r[2]),"usd":finite(r[3])} for r in raw]
+        fields=["contracts","btc","usd"]
+        period=3600000
+    else:
+        raw=get(base+"long-short-account-ratio-contract",instId=INST,period="1H",limit=100)
+        items=[{"ts":int(r[0]),"account_ratio":finite(r[1])} for r in raw]
+        fields=["account_ratio"]
+        period=3600000
+    by={}
+    for r in items:
+        # For hourly bars conservatively exclude the current hour.
+        if r["ts"]+(period or 0)>asof:
+            continue
+        if r["ts"] in by and by[r["ts"]]!=r:
+            raise ValueError("conflicting history timestamps")
+        by[r["ts"]]=r
+    rows=[by[t] for t in sorted(by)]
+    if not rows or asof-rows[-1]["ts"]>(10800000 if period else 86400000):
+        raise ValueError("missing or stale history")
+    changes={}
+    if kind=="oi_history":
+        for h in (1,4,24,72):
+            old=by.get(rows[-1]["ts"]-h*3600000)
+            if old and old["btc"]>0:
+                changes[str(h)]=(rows[-1]["btc"]/old["btc"]-1)*100
+    return {"instrument":INST,"period_ms":period,"fields":fields,"rows":rows,
+            "oi_btc_change_pct":changes,"note":"OI coin units, account count ratio, or settled funding; not CVD or liquidation."}
+
+
 def snapshot():
-    asof=now_ms()
+    local_asof=now_ms()
+    clock_warning=None
+    try:
+        offset,rtt=clock_offset()
+    except Exception as exc:
+        offset,rtt=0,None
+        clock_warning=str(exc)
+    asof=now_ms()+offset
     result={"schema":SCHEMA,"source":"OKX public REST","instrument":INST,
             "asof_ms":asof,"mode":"live","frames":{},"errors":{},"derivatives":{},
             "notes":["OHLCV timestamps are candle opens in UTC ms; volume is base currency.",
                      "Indicators use closed candles only; EMA seed is finite-history SMA.",
                      "Gaps and pivots are candidates, not confirmed ICT setups.",
-                     "OI/funding are snapshots, not CVD or liquidation data."]}
+                     "OI/funding histories are optional; no CVD or liquidation coverage."]}
+    result["clock"]={"offset_ms":offset,"round_trip_ms":rtt,"error":clock_warning}
+    result["local_asof_ms"]=local_asof
     for tf,(bar,step) in BARS.items():
         try:
-            raw=get("/api/v5/market/candles",instId=INST,bar=bar,limit=300)
-            result["frames"][tf]=features(parse_candles(raw,step,asof),step,asof)
+            rows,warning=candle_history(bar,step,asof)
+            result["frames"][tf]=features(rows,step,asof)
+            result["frames"][tf]["ema200_warmup_bars"]=len(rows)-200
+            if warning:
+                result["frames"][tf]["warmup_warning"]=warning
         except Exception as e:
             result["errors"][tf]=str(e)
     for key,path,params in [
@@ -146,12 +224,20 @@ def snapshot():
         try:
             row=get(path,**params)[0]
             ts=int(row["ts"])
-            if not 0<=now_ms()-ts<=600000:
+            received=now_ms()
+            age=received+offset-ts
+            tolerance=max(2000,(rtt or 0)//2+1000) if rtt is not None else 2000
+            if not -tolerance<=age<=(60000 if key=="ticker" else 600000):
                 raise ValueError("stale or future source timestamp")
             fields={"ticker":("last","bidPx","askPx"),"open_interest":("oi","oiCcy","oiUsd"),"funding":("fundingRate","fundingTime","nextFundingTime")}[key]
             result["derivatives"][key]={"source_ts":ts,"collected_at":now_ms(),**{k:row[k] for k in fields if k in row}}
         except Exception as e:
             result["errors"][key]=str(e)
+    for key in ("oi_history","funding_history","long_short_history"):
+        try:
+            result["derivatives"][key]=history_rows(key,asof)
+        except Exception as exc:
+            result["errors"][key]=str(exc)
     result["ready"]=all(tf in result["frames"] for tf in ("15m","1h","4h","12h","1d")) and "ticker" in result["derivatives"]
     result["completed_at_ms"]=now_ms()
     return result
@@ -168,7 +254,7 @@ def digest(doc):
 def validate_report(report,snap):
     if snap.get("mode")!="live" or not snap.get("ready"):
         raise ValueError("research report needs ready live snapshot")
-    if not 0 <= now_ms()-snap["completed_at_ms"] <= 900000:
+    if not 0 <= now_ms()-snap.get("local_asof_ms",snap["completed_at_ms"]) <= 900000:
         raise ValueError("snapshot older than 15 minutes")
     side=report["direction"]
     if side not in ("long","short","neutral"):
