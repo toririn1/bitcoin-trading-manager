@@ -1,0 +1,17 @@
+name: Agent native research self-test
+on:
+  push:
+    branches: [research/agent-native-btc]
+    paths: ['agent_native/**', '.github/workflows/agent-native-research-test.yml']
+permissions:
+  contents: read
+jobs:
+  offline-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run offline self-tests
+        run: |
+          python3 -m compileall -q agent_native
+          python3 agent_native/btc_v2.py self-test
