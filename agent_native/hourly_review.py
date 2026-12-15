@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 import sys
+from collections import Counter
 from pathlib import Path
 import btc_cli as core
 import btc_v2 as v2
@@ -75,6 +76,26 @@ def assess(view,path,complete):
     return out
 
 
+def persistence_baseline(rec,path,complete):
+    frame=rec["snapshot"].get("frames",{}).get("1h",{})
+    bars=frame.get("recent_ohlcv",[])
+    if not bars or frame.get("closed_at",float("inf"))>rec["issued_at_ms"]:
+        return {"status":"unavailable"}
+    last=bars[-1]
+    if len(last)!=6 or last[1]<=0 or last[4]<=0:
+        return {"status":"unavailable"}
+    change=(last[4]/last[1]-1)*100
+    expected="long" if change>0.1 else "short" if change<-0.1 else "neutral"
+    result={"direction":expected,"prior_1h_return_pct":change,"status":"pending"}
+    if complete and path["status"]=="observed":
+        actual=path["return_pct"]
+        direction="long" if actual>0.1 else "short" if actual<-0.1 else "neutral"
+        result["status"]="correct" if direction==expected else "incorrect"
+    elif complete:
+        result["status"]="unavailable"
+    return result
+
+
 def checkpoint(rec,asof,rows=None):
     v2.verify(rec)
     issued=rec["issued_at_ms"]
@@ -103,6 +124,7 @@ def checkpoint(rec,asof,rows=None):
     return {"protocol":PROTOCOL,"record_sha256":core.digest(rec),"issued_at_ms":issued,
             "review_asof_ms":asof,"hourly_cutoff_ms":issued+HOUR,"hourly_complete":asof>=issued+HOUR,
             "market_path":path,"assessment":assessment,"data_source":source,
+            "persistence_baseline":persistence_baseline(rec,path,asof>=issued+HOUR),
             "note":"Partial progress is not final horizon accuracy or trade PnL. First/last incomplete bars excluded."}
 
 
@@ -145,6 +167,36 @@ def link(previous,current,review,reflection,prior_link=None):
             "note":"Semantic grouping is agent-proposed, not proof of independence. Original records never modified."}
 
 
+def scorecard(reviews):
+    # Each issued forecast counted once; ignore early pending checkpoints.
+    # Choose the earliest valid completed observation, not the most favorable.
+    chosen={}
+    for doc in sorted(reviews,key=lambda d:d["review_asof_ms"]):
+        if doc.get("protocol")!=PROTOCOL:
+            raise ValueError("unknown review protocol")
+        if doc["hourly_complete"] and doc["market_path"]["status"]=="observed":
+            key=doc["record_sha256"]
+            if key in chosen and core.digest(chosen[key]["market_path"])!=core.digest(doc["market_path"]):
+                raise ValueError("conflicting completed market path for "+key)
+            chosen.setdefault(key,doc)
+    groups={}
+    for doc in chosen.values():
+        baseline=doc.get("persistence_baseline",{}).get("status")
+        for name,row in doc["assessment"].items():
+            g=groups.setdefault(name,{"grades":Counter(),"matched_baseline":Counter(),"range_hits":0,"range_n":0})
+            grade=row["hourly_grade"]
+            g["grades"][grade]+=1
+            if grade in ("correct","incorrect") and baseline in ("correct","incorrect"):
+                g["matched_baseline"]["n"]+=1
+                g["matched_baseline"]["agent_correct"]+=int(grade=="correct")
+                g["matched_baseline"]["baseline_correct"]+=int(baseline=="correct")
+            if "close_range_hit" in row:
+                g["range_n"]+=1
+                g["range_hits"]+=int(row["close_range_hit"])
+    return {"protocol":PROTOCOL,"completed_unique_forecasts":len(chosen),"by_role":groups,
+            "note":"Descriptive hourly forecast metrics only; overlapping hypotheses and serial dependence remain. Baseline repeats previous closed 1h return sign with same ±0.1% band. No calibrated win probability or automatic reweighting."}
+
+
 def status(out):
     if out.get("schema")==1:
         return {"combined":out.get("combined",{}).get("status","unknown")}
@@ -166,6 +218,12 @@ def self_test():
     assert status({"schema":1,"combined":{"status":"pending"}})=={"combined":"pending"}
     assert status({"schema":2,"outcomes":{"combined":{"status":"t1"}}})=={"combined":"t1"}
     assert trajectory(bars,1,HOUR)["full_bars"]==11
+    sample={"protocol":PROTOCOL,"record_sha256":"fixture","review_asof_ms":HOUR,
+            "hourly_complete":True,"market_path":path,"assessment":{"combined":assess(view,path,True)},
+            "persistence_baseline":{"status":"incorrect"}}
+    stats=scorecard([sample,sample])
+    assert stats["completed_unique_forecasts"]==1
+    assert stats["by_role"]["combined"]["matched_baseline"]["agent_correct"]==1
     print("hourly review self-test passed")
 
 
@@ -180,6 +238,7 @@ def main():
         b.add_argument("--"+name,required=True)
     b.add_argument("--prior-link");b.add_argument("--out")
     s=sub.add_parser("status");s.add_argument("--outcome",required=True)
+    g=sub.add_parser("scorecard");g.add_argument("reviews",nargs="+")
     args=p.parse_args()
     if args.cmd=="self-test":
         self_test();return
@@ -190,6 +249,8 @@ def main():
     elif args.cmd=="link":
         result=link(core.read(args.previous),core.read(args.current),core.read(args.review),core.read(args.reflection),
                     core.read(args.prior_link) if args.prior_link else None)
+    elif args.cmd=="scorecard":
+        result=scorecard([core.read(x) for x in args.reviews])
     else:
         result=status(core.read(args.outcome))
     if getattr(args,"out",None):
