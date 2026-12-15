@@ -35,3 +35,8 @@ btc-dashboard/node_modules/
 
 # 로컬 데이터
 data/
+
+# Agent-native BTC local runtime records (never commit)
+local_agent_records/
+btc-snapshot*.json
+btc-report*.json
