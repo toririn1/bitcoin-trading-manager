@@ -244,3 +244,90 @@ python agent_native/btc_v2.py snapshot --out btc-snapshot-okx.json --venues
   cover aggregation, stale data and restriction classification, not live
   network availability. Report actual source availability, packet bytes,
   wall time, rate-limit events and visible quota deltas separately.
+
+## Hourly self-review and forecast continuity (hourly-review-v1)
+
+For a user-approved 1h analysis schedule, do not generate disconnected
+reports or rewrite the old forecast. At the start of each run, locate the
+previous immutable record, then run:
+```sh
+python agent_native/hourly_review.py checkpoint --previous local_agent_records/PREVIOUS_HASH.json --out local_agent_records/review-PREVIOUS_HASH-TIME.json
+```
+Use a fresh output filename and run before issuing the new forecast. This
+fetches completed OKX 5m history, records realized open/high/low/close,
+percentage move and both excursions from the first full bar after issue
+until the 1h cutoff, and evaluates all previously specified plans unchanged.
+If less than one hour elapsed, hourly grade is pending. A missing or partial
+interval is disclosed. An old 24h directional forecast has progress, not a
+1h accuracy grade; the 24h outcome is evaluated separately. Never invent a
+historical next-hour expectation or label unfilled price targets trade wins.
+If the old hypothesis is still open, do not move its original stop/target.
+Any new hypothesis is a separate record, not a real position instruction.
+
+New reports should additionally specify `next_hour` at combined and each
+role level where supportable. Example (synthetic):
+```json
+{"direction":"short","close_range":[95,99],"reason":"Example only"}
+```
+The neutral band is fixed at ±0.1% on the observed full-bar return. Use
+direction unavailable or null close_range when uncertain. A close range
+is not an intrahour high/low range. Do not equate a 1h countertrend move
+with the success or failure of the 24h thesis. Optional combined
+`timeframe_outlook` contains exactly "1h", "4h", "24h", each with
+direction and reason. The 1h direction must match next_hour.
+
+Review before synthesis: distinguish accurate direction from realistic
+entry, timing, target/stop behavior, invalidation, and reasoning quality.
+Identify which original evidence survived, which did not, and what genuinely
+new information arrived. Do not rationalize a wrong forecast after the fact,
+nor assume a correct forecast proves its causal explanation. If still
+unresolved, say so. Keep review compact and do not reread all historical
+records each hour. Retain the earlier hypothesis ID on continuation, and
+separately record any new candidate; correlated forecasts are not independent
+trials. Do not automatically change scores or strategy weights based on one
+hour. Weekly review may propose a versioned change, evaluated prospectively.
+
+After recording the current analysis using btc_v2.py record, save a local
+reflection JSON:
+```json
+{"disposition":"maintain","what_worked":"Example","what_missed":"Example","new_evidence":"Example","reason":"Example"}
+```
+Dispositions: maintain, strengthen, weaken, retire, replace, new.
+Then link the records and checkpoint without changing any of them:
+```sh
+python agent_native/hourly_review.py link --previous PREVIOUS.json --current CURRENT.json --review REVIEW.json --reflection REFLECTION.json --out LINK.json
+```
+For a continuing chain supply --prior-link PREVIOUS_LINK.json. Without it
+the previous record hash starts the group; with it the ID is inherited
+for maintain/strengthen/weaken/retire. Keep links and review files in
+local_agent_records or other approved private storage, not in public Git.
+The new report must clearly identify which plan is active for reference;
+the link alone does not cancel, amend or execute any plan. Display a short
+line below the main price table: previous forecast outcome, maintained/
+weakened/replaced, and the reason. Show detailed reflection only on request.
+
+For the existing code-only tracking hook, normalize v1 and v2 evaluation
+status with:
+```sh
+python agent_native/hourly_review.py status --outcome OUTCOME.json
+```
+This handles v1 combined.status vs v2 outcomes.*.status. The Dot's actual
+hook still needs to adopt this command or equivalent logic.
+
+New optional trigger `confirm_retest`: same zone and directional 5m close
+confirmation as close_confirm, then wait at most max_wait_bars (1..12)
+subsequent complete 5m bars for the entry midpoint touch. Prior target,
+stop or close invalidation cancels the setup; ambiguous same-bar fill/exit
+is not counted as a win. Example:
+```json
+{"type":"confirm_retest","zone":[100,112],"close_level":98,"max_wait_bars":3}
+```
+This does not change the old close_confirm or midpoint_touch models.
+Include distinct trigger type in research comparisons. Existing v1/v2
+records remain valid and are not migrated.
+
+This extension provides checkpoints, explicit short-horizon forecasts,
+lineage sidecars and status normalization, not automatic model training or
+a complete hypothesis-group-adjusted statistical evaluator. Remaining:
+cache/incremental collection, Gate/Bitget additional data, full group-aware
+statistics, simple-rule baseline tests, and authorized external data intake.
