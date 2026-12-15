@@ -61,6 +61,14 @@ def assemble(snap,roles,combined,now,config=paper.CONFIG):
     need(combined["counter_scenario"],"counter_scenario")
     if not isinstance(combined["risks"],list):raise ValueError("risks list")
     for x in combined["risks"]:need(x,"risk")
+    reflection=combined.get("reflection")
+    if reflection is not None:
+        if reflection["disposition"] not in ("new","maintain","strengthen","weaken","retire","replace"):
+            raise ValueError("reflection disposition")
+        for k in ("what_worked","what_missed","new_evidence"):need(reflection[k],k)
+        ref=reflection.get("previous_record_id")
+        if ref is not None and (not isinstance(ref,str) or len(ref)!=64 or any(x not in "0123456789abcdef" for x in ref)):
+            raise ValueError("previous record reference")
     action=combined["paper_action"]
     if action not in paper.ACTIONS:raise ValueError("paper action")
     # A research plan and account execution permission are independent.
@@ -94,6 +102,11 @@ def load_records(root):
     records.sort(key=lambda r:r["issued_at_ms"])
     if not records:raise ValueError("no V3 records")
     if any(core.digest(r["account_config"])!=core.digest(records[0]["account_config"]) for r in records):raise ValueError("account config changed")
+    for i,r in enumerate(records):
+        review=r["report"].get("reflection")
+        if review is not None:
+            expected=core.digest(records[i-1]) if i else None
+            if review.get("previous_record_id")!=expected:raise ValueError("reflection references wrong preceding record")
     return records
 
 def cache_bars(path,start,asof):
@@ -110,11 +123,31 @@ def cache_bars(path,start,asof):
         json.dump(rows,f,allow_nan=False,separators=(",",":"));f.flush();os.fsync(f.fileno())
     os.replace(tmp,path);return rows
 
+def role_accounts(records,bars,asof,config,funding):
+    """Separate capital per role; candidate rules identical, no six-way pooled exposure."""
+    result={}
+    # Preserve historical funding observations while deriving shadow-only role actions.
+    for k in ROLES:
+        derived=[]
+        for r in records:
+            view=r["report"]["views"][k]
+            rr={**r,"report":{**view,"paper_action":"new_plan" if view.get("plan") else "wait"}}
+            derived.append(rr)
+        x=paper.replay(derived,bars,asof,config,funding)
+        result[k]={"equity_usdt":x["equity_usdt"],"closed_count":len(x["closed_trades"]),
+                   "wins":x["wins"],"realized_change_usdt":x["realized_change_usdt"],
+                   "unrealized_usdt":x["unrealized_usdt"],"max_drawdown_pct":x["max_close_equity_drawdown_pct"],
+                   "closed_trades":x["closed_trades"],"active":x["active"],"pending":x["pending"],
+                   "event_counts":x["event_counts"]}
+    return result
+
 def evaluate(records,bars,asof,funding=()):
     rs=[r for r in records if r["issued_at_ms"]<=asof]
     if not rs:raise ValueError("no issued records")
+    config=rs[0]["account_config"]
     return {"schema":"v3-evaluation","asof_ms":asof,"record_ids":[core.digest(r) for r in rs],
-            "account":paper.replay(rs,bars,asof,rs[0]["account_config"],funding),"scorecard":scoring.scorecard(rs,bars,asof)}
+            "account":paper.replay(rs,bars,asof,config,funding),"scorecard":scoring.scorecard(rs,bars,asof),
+            "role_accounts":role_accounts(rs,bars,asof,config,funding)}
 
 def self_test():
     paper.self_test()
@@ -165,7 +198,7 @@ def main():
     elif args.cmd=="render":
         rec=core.read(args.record);verify(rec);e=core.read(args.evaluation) if args.evaluation else {}
         if e and core.digest(rec) not in e["record_ids"]:raise ValueError("evaluation does not include record")
-        print(renderer.render(rec,e.get("account"),e.get("scorecard")))
+        print(renderer.render(rec,e.get("account"),e.get("scorecard"),e.get("role_accounts")))
 if __name__=="__main__":
     try:main()
     except (ValueError,KeyError,OSError,TypeError) as exc:
