@@ -191,3 +191,56 @@ whole percentages cannot measure a single small job precisely. Track
 weekly cumulative consumption including unrelated jobs, and disclose the
 confounding. Never infer exact token cost from input bytes. Preserve the
 existing weekly/monthly research until the user explicitly changes it.
+
+## Cross-venue extension (experimental)
+
+The technical chart and all simulated executions still use OKX BTC-USDT-SWAP.
+The default v2 snapshot additionally attempts seven public, unauthenticated
+market-data sources: Binance, Bybit, Gate, Bitget, Hyperliquid, Coinbase
+and Kraken. No orders or private endpoints. No paid APIs. A failure at an
+optional venue must not block OKX analysis or cause a silent substitution.
+
+```sh
+python agent_native/btc_v2.py snapshot --out btc-snapshot.json
+# Restrict to successful venues or avoid overlap with the existing collector:
+python agent_native/btc_v2.py snapshot --out btc-snapshot-next.json --venues gate bitget hyperliquid coinbase kraken
+# OKX-only fallback:
+python agent_native/btc_v2.py snapshot --out btc-snapshot-okx.json --venues
+```
+
+- Binance and Bybit: linear USDT perpetual mark/index, available OI and
+  hourly OI change, published funding. Binance funding cadence is inferred
+  from past settlements and is not asserted as the current interval.
+- Gate: linear contract size multiplied by contract multiplier for BTC OI.
+- Bitget: mark/index/last and current funding, with interval; OI deliberately
+  omitted pending unit validation.
+- Hyperliquid: mark/oracle, BTC OI, hourly funding, receipt-only timestamp.
+- Coinbase and Kraken: USD spot last-price references, not perpetual quotes
+  or evidence of net spot buying. Kraken ticker is receipt-only.
+- OKX and other verified timestamped observations are compared only within
+  the same quote currency, market type and price type. No last/mark mixing,
+  no USD=USDT assumption, no spot/perpetual median. Receipt-only observations
+  are available separately and excluded from strict aggregates.
+- BTC OI aggregate is only for covered, timestamped linear perpetuals,
+  not global BTC OI. Compare changes per venue; no volume-only weights or
+  imputation. Published funding rates with a known interval are expressed
+  as simple 8h-equivalents; not realized returns. Do not interpret positive
+  OI change alone as evidence of longs or shorts.
+- Record failures explicitly. HTTP 401/403/451 means unavailable/restricted;
+  429 means rate limited. Respect limits, no proxy or geographic bypass,
+  no repeated attempts within the run. After the first host capability
+  test use --venues with the supported sources. Recheck restricted sources
+  infrequently only when appropriate. At most four venue workers.
+- Cross-venue normalized rows and comparisons are included once in brief,
+  and in the derivatives full packet; no duplicate technical analyses on
+  each venue. Coverage and partial errors appear below the main report.
+  The record and outcome include cross_venue_profile for segregated stats.
+- Do not infer complete CVD or liquidation data from these endpoints.
+  Deribit options, MEXC, long-term local snapshot comparisons, actual
+  trade-flow and a unified observer cache remain future work. Existing
+  observer jobs and files are unchanged; avoid redundant collection where
+  fresh equivalent observations can be reused without changing the source.
+- Test adapters on the real agent host before regular scheduling. Unit tests
+  cover aggregation, stale data and restriction classification, not live
+  network availability. Report actual source availability, packet bytes,
+  wall time, rate-limit events and visible quota deltas separately.
