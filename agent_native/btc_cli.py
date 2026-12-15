@@ -1,0 +1,327 @@
+"""Agent-native BTC research CLI. Public reads only; no orders or LLM calls."""
+import argparse
+import hashlib
+import json
+import math
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from statistics import mean
+
+BASE = "https://www.okx.com"
+INST = "BTC-USDT-SWAP"
+BARS = {"5m": ("5m", 300000), "15m": ("15m", 900000),
+        "1h": ("1H", 3600000), "4h": ("4H", 14400000),
+        "12h": ("12Hutc", 43200000), "1d": ("1Dutc", 86400000)}
+ROLES = ("ict_smc", "wyckoff", "elliott", "momentum", "trend", "derivatives")
+SCHEMA = 1
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def get(path, **params):
+    url = BASE + path + "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": "agent-native-btc/0.1", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=12) as response:
+        doc = json.load(response)
+    if doc.get("code") != "0" or not isinstance(doc.get("data"), list) or not doc["data"]:
+        raise ValueError("OKX error or empty data: " + str(doc.get("msg")))
+    return doc["data"]
+
+
+def finite(x):
+    x = float(x)
+    if not math.isfinite(x):
+        raise ValueError("non-finite number")
+    return x
+
+
+def parse_candles(rows, step, asof):
+    by_ts = {}
+    for row in rows:
+        if len(row) < 9 or row[8] != "1":
+            continue
+        ts = int(row[0])
+        if ts + step > asof:
+            continue
+        if ts % step:
+            raise ValueError("unaligned UTC candle")
+        o, h, l, c, v = map(finite, (row[1], row[2], row[3], row[4], row[6]))
+        if not (0 < l <= min(o, c) <= max(o, c) <= h and v >= 0):
+            raise ValueError("invalid OHLCV")
+        item = [ts, o, h, l, c, v]
+        if ts in by_ts and by_ts[ts] != item:
+            raise ValueError("conflicting duplicate candle")
+        by_ts[ts] = item
+    return [by_ts[t] for t in sorted(by_ts)]
+
+
+def ema(xs, n):
+    out = [mean(xs[:n])]
+    for x in xs[n:]:
+        out.append(out[-1] + (x - out[-1]) * 2 / (n + 1))
+    return out
+
+
+def wilder(xs, n):
+    if len(xs) < n:
+        raise ValueError("insufficient history")
+    out = [mean(xs[:n])]
+    for x in xs[n:]:
+        out.append((out[-1] * (n - 1) + x) / n)
+    return out
+
+
+def features(rows, step, asof):
+    if len(rows) < 250:
+        raise ValueError("need at least 250 closed candles")
+    if any(b[0] - a[0] != step for a, b in zip(rows, rows[1:])):
+        raise ValueError("candle gap")
+    if not 0 <= asof - (rows[-1][0] + step) <= step + 120000:
+        raise ValueError("stale closed candles")
+    c = [r[4] for r in rows]
+    tr = [max(b[2] - b[3], abs(b[2] - a[4]), abs(b[3] - a[4])) for a, b in zip(rows, rows[1:])]
+    d = [b-a for a,b in zip(c,c[1:])]
+    g = wilder([max(x,0) for x in d],14)
+    l = wilder([max(-x,0) for x in d],14)
+    rsi = [50 if a == b == 0 else 100 if b == 0 else 100 - 100/(1+a/b) for a,b in zip(g,l)]
+    f,s = ema(c,12),ema(c,26)
+    macd = [a-b for a,b in zip(f[14:],s)]
+    sig = ema(macd,9)
+    hist = [a-b for a,b in zip(macd[8:],sig)]
+    pivots = []
+    for i in range(max(3,len(rows)-120),len(rows)-3):
+        r = rows[i]
+        w = rows[i-3:i+4]
+        if r[2] == max(x[2] for x in w) and sum(x[2]==r[2] for x in w)==1:
+            pivots.append({"ts":r[0],"confirmed_at":rows[i+3][0]+step,"type":"high","price":r[2],"rsi":rsi[i-14]})
+        if r[3] == min(x[3] for x in w) and sum(x[3]==r[3] for x in w)==1:
+            pivots.append({"ts":r[0],"confirmed_at":rows[i+3][0]+step,"type":"low","price":r[3],"rsi":rsi[i-14]})
+    gaps = []
+    for i in range(max(2,len(rows)-80),len(rows)):
+        a,_,b=rows[i-2:i+1]
+        if b[3]>a[2]:
+            lo,hi,side=a[2],b[3],"bull"
+        elif b[2]<a[3]:
+            lo,hi,side=b[2],a[3],"bear"
+        else:
+            continue
+        later=rows[i+1:]
+        touched=any(x[3]<=hi and x[2]>=lo for x in later)
+        filled=any(x[3]<=lo for x in later) if side=="bull" else any(x[2]>=hi for x in later)
+        gaps.append({"ts":b[0],"side":side,"zone":[lo,hi],"touched":touched,"fully_filled":filled})
+    return {"closed_at":rows[-1][0]+step,"count":len(rows),"close":c[-1],
+            "ema":{str(n):ema(c,n)[-1] for n in (20,50,200)},
+            "rsi14":rsi[-1],"rsi_recent":rsi[-12:],"atr14":wilder(tr,14)[-1],
+            "macd_hist_recent":hist[-12:],"volume_base":rows[-1][5],
+            "volume_ratio_20":rows[-1][5]/mean(r[5] for r in rows[-21:-1]) if sum(r[5] for r in rows[-21:-1]) else None,
+            "range20":[min(r[3] for r in rows[-20:]),max(r[2] for r in rows[-20:])],
+            "confirmed_pivots":pivots[-16:],"three_candle_gaps":gaps[-12:],
+            "recent_ohlcv":rows[-24:]}
+
+
+def snapshot():
+    asof=now_ms()
+    result={"schema":SCHEMA,"source":"OKX public REST","instrument":INST,
+            "asof_ms":asof,"mode":"live","frames":{},"errors":{},"derivatives":{},
+            "notes":["OHLCV timestamps are candle opens in UTC ms; volume is base currency.",
+                     "Indicators use closed candles only; EMA seed is finite-history SMA.",
+                     "Gaps and pivots are candidates, not confirmed ICT setups.",
+                     "OI/funding are snapshots, not CVD or liquidation data."]}
+    for tf,(bar,step) in BARS.items():
+        try:
+            raw=get("/api/v5/market/candles",instId=INST,bar=bar,limit=300)
+            result["frames"][tf]=features(parse_candles(raw,step,asof),step,asof)
+        except Exception as e:
+            result["errors"][tf]=str(e)
+    for key,path,params in [
+        ("ticker","/api/v5/market/ticker",{"instId":INST}),
+        ("open_interest","/api/v5/public/open-interest",{"instType":"SWAP","instId":INST}),
+        ("funding","/api/v5/public/funding-rate",{"instId":INST})]:
+        try:
+            row=get(path,**params)[0]
+            ts=int(row["ts"])
+            if not 0<=now_ms()-ts<=600000:
+                raise ValueError("stale or future source timestamp")
+            fields={"ticker":("last","bidPx","askPx"),"open_interest":("oi","oiCcy","oiUsd"),"funding":("fundingRate","fundingTime","nextFundingTime")}[key]
+            result["derivatives"][key]={"source_ts":ts,"collected_at":now_ms(),**{k:row[k] for k in fields if k in row}}
+        except Exception as e:
+            result["errors"][key]=str(e)
+    result["ready"]=all(tf in result["frames"] for tf in ("15m","1h","4h","12h","1d")) and "ticker" in result["derivatives"]
+    result["completed_at_ms"]=now_ms()
+    return result
+
+
+def canonical(doc):
+    return json.dumps(doc,sort_keys=True,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode()
+
+
+def digest(doc):
+    return hashlib.sha256(canonical(doc)).hexdigest()
+
+
+def validate_report(report,snap):
+    if snap.get("mode")!="live" or not snap.get("ready"):
+        raise ValueError("research report needs ready live snapshot")
+    if not 0 <= now_ms()-snap["completed_at_ms"] <= 900000:
+        raise ValueError("snapshot older than 15 minutes")
+    side=report["direction"]
+    if side not in ("long","short","neutral"):
+        raise ValueError("invalid direction")
+    roles=report["views"]
+    if set(roles)!=set(ROLES):
+        raise ValueError("six distinct required views")
+    for role,v in roles.items():
+        if v["direction"] not in ("long","short","neutral","unavailable"):
+            raise ValueError("invalid view direction: "+role)
+        if not isinstance(v.get("evidence"),list) or not v["evidence"] or not all(isinstance(x,str) and x.strip() for x in v["evidence"]):
+            raise ValueError("missing evidence: "+role)
+    for k in ("rationale","invalidation"):
+        if not isinstance(report.get(k),str) or not report[k].strip():
+            raise ValueError("missing "+k)
+    if not isinstance(report.get("horizon_hours"),int) or not 1<=report["horizon_hours"]<=72:
+        raise ValueError("horizon must be 1..72 hours")
+    if not 0<=finite(report["score"])<=100:
+        raise ValueError("invalid uncalibrated score")
+    if side=="neutral":
+        if any(report.get(k) is not None for k in ("entry","stop","t1")):
+            raise ValueError("neutral must not have trade levels")
+        return None
+    lo,hi=map(finite,report["entry"])
+    stop,target=map(finite,(report["stop"],report["t1"]))
+    if not 0<lo<=hi or not 0<min(stop,target):
+        raise ValueError("invalid prices")
+    sign=1 if side=="long" else -1
+    if any(sign*(e-stop)<=0 or sign*(target-e)<=0 for e in (lo,hi)):
+        raise ValueError("levels do not bracket entry")
+    e=(lo+hi)/2
+    rr=lambda x: sign*(target-x)/(sign*(x-stop))
+    return {"entry_midpoint":e,"gross_rr_t1":rr(e),"gross_rr_range":sorted([rr(lo),rr(hi)]),
+            "note":"Gross R:R excludes all costs; score is not probability."}
+
+
+def save_report(report,snap,root):
+    metrics=validate_report(report,snap)
+    record={"schema":SCHEMA,"instrument":INST,"issued_at_ms":now_ms(),
+            "snapshot_sha256":digest(snap),"snapshot":snap,"report":report,"metrics":metrics}
+    root=Path(root)
+    root.mkdir(parents=True,exist_ok=True)
+    path=root/(digest(record)+".json")
+    with path.open("x",encoding="utf-8") as f:
+        json.dump(record,f,ensure_ascii=False,indent=2,allow_nan=False)
+    return str(path)
+
+
+def evaluate(record,rows,step,asof):
+    # Fixed midpoint limit, no extrapolation across missing or partial bars.
+    report=record["report"]
+    if report["direction"]=="neutral":
+        return {"status":"neutral"}
+    issued=record["issued_at_ms"]
+    expiry=issued+report["horizon_hours"]*3600000
+    first=((issued+step-1)//step)*step
+    end=min(expiry,asof)
+    data=[r for r in rows if r[0]>=first and r[0]+step<=end]
+    if [r[0] for r in data] != list(range(first,end-step+1,step)):
+        return {"status":"data_gap"}
+    if first!=issued and not data:
+        return {"status":"pending_partial_interval"}
+    sign=1 if report["direction"]=="long" else -1
+    entry=mean(report["entry"])
+    stop,target=report["stop"],report["t1"]
+    filled=False
+    for ts,o,h,l,c,v in data:
+        hit_entry=l<=entry<=h
+        hit_stop=l<=stop if sign==1 else h>=stop
+        hit_target=h>=target if sign==1 else l<=target
+        if not filled:
+            if hit_entry:
+                if hit_stop or hit_target:
+                    return {"status":"ambiguous_fill_bar","ts":ts}
+                filled=True
+            elif hit_target:
+                return {"status":"target_before_fill","ts":ts}
+            elif hit_stop:
+                return {"status":"stop_before_fill","ts":ts}
+            continue
+        if hit_stop and hit_target:
+            return {"status":"ambiguous_exit_bar","ts":ts}
+        if hit_stop or hit_target:
+            exit_price=stop if hit_stop else target
+            if sign*(o-stop)<0 and hit_stop:
+                exit_price=o
+            return {"status":"stop" if hit_stop else "t1","ts":ts,
+                    "gross_r":sign*(exit_price-entry)/abs(entry-stop)}
+    # No expiry settlement from partial time intervals.
+    return {"status":("expired_open" if filled else "expired_unfilled") if asof>=expiry else ("open" if filled else "pending"),
+            "excluded_partial_start_ms":first-issued,"excluded_partial_end_ms":max(0,end-first)%step}
+
+
+def self_test():
+    step=300000
+    rows=[[i*step,100,102,98,100,2] for i in range(300)]
+    f=features(rows,step,300*step)
+    assert f["rsi14"]==50 and f["atr14"]==4 and f["ema"]["200"]==100
+    assert max(map(abs,f["macd_hist_recent"]))==0
+    raw=[["0","100","102","98","100","1","2","200","1"],[str(step),"100","102","98","100","1","2","200","0"]]
+    assert len(parse_candles(raw,step,2*step))==1
+    try:
+        features(rows[:150]+rows[151:],step,300*step)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("gap accepted")
+    report={"direction":"short","entry":[100,110],"stop":120,"t1":75,"horizon_hours":1}
+    rec={"report":report,"issued_at_ms":0}
+    candles=[[0,110,112,104,108,1],[step,108,110,74,80,1]]
+    assert evaluate(rec,candles,step,2*step)["gross_r"]==2
+    assert evaluate(rec,[[0,110,112,70,80,1]],step,step)["status"]=="ambiguous_fill_bar"
+    assert evaluate(rec,[[step,110,112,104,108,1]],step,2*step)["status"]=="data_gap"
+    print("self-test passed")
+
+
+def read(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    sub=p.add_subparsers(dest="cmd",required=True)
+    s=sub.add_parser("snapshot")
+    s.add_argument("--out",required=True)
+    r=sub.add_parser("record")
+    r.add_argument("--snapshot",required=True)
+    r.add_argument("--report",required=True)
+    r.add_argument("--dir",default="local_agent_records")
+    e=sub.add_parser("evaluate")
+    e.add_argument("--record",required=True)
+    e.add_argument("--candles",required=True,help="JSON array of complete UTC 5m OHLCV rows from same instrument")
+    e.add_argument("--asof-ms",required=True,type=int)
+    sub.add_parser("self-test")
+    a=p.parse_args()
+    if a.cmd=="self-test":
+        self_test()
+    elif a.cmd=="snapshot":
+        doc=snapshot()
+        with Path(a.out).open("x",encoding="utf-8") as f:
+            json.dump(doc,f,ensure_ascii=False,indent=2,allow_nan=False)
+        print(json.dumps({"ready":doc["ready"],"errors":doc["errors"],"path":a.out}))
+        return 0 if doc["ready"] else 2
+    elif a.cmd=="record":
+        print(save_report(read(a.report),read(a.snapshot),a.dir))
+    elif a.cmd=="evaluate":
+        print(json.dumps(evaluate(read(a.record),read(a.candles),300000,a.asof_ms)))
+    return 0
+
+
+if __name__=="__main__":
+    try:
+        sys.exit(main())
+    except (ValueError,KeyError,OSError,TypeError) as exc:
+        print(str(exc),file=sys.stderr)
+        sys.exit(2)
