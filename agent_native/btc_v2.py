@@ -331,6 +331,7 @@ def evaluate_record(rec,asof,rows=None):
         proxy={"issued_at_ms":rec["issued_at_ms"],"report":{"horizon_hours":maxh}}
         rows=core.fetch_evaluation_candles(proxy,asof) if any(v["direction"] in ("long","short") for v in views.values()) else []
     return {"schema":2,"analysis_version":rec["analysis_version"],"record_sha256":core.digest(rec),
+            "input_profile":report.get("input_profile","full"),
             "evaluated_at_ms":asof,"data_source":"offline supplied or OKX closed 5m (see CLI metadata)",
             "outcomes":{k:{**evaluate_plan(v,rec["issued_at_ms"],rows,asof),
                           "direction_outcome":directional_outcome(v,rec["issued_at_ms"],rows,asof)} for k,v in views.items()}}
@@ -422,7 +423,7 @@ def summary(documents):
             raise ValueError("duplicate record outcome: "+key)
         seen.add(key)
         for name,out in doc["outcomes"].items():
-            group=groups.setdefault((doc["analysis_version"],name),{"status":Counter(),"direction":Counter(),"gross":[],"adjusted":[]})
+            group=groups.setdefault((doc["analysis_version"],doc.get("input_profile","full"),name),{"status":Counter(),"direction":Counter(),"gross":[],"adjusted":[]})
             group["status"][out["status"]]+=1
             group["direction"][out.get("direction_outcome",{}).get("status","unavailable")]+=1
             if "gross_r" in out:
@@ -430,9 +431,9 @@ def summary(documents):
             if "fee_slippage_adjusted_r" in out:
                 group["adjusted"].append(out["fee_slippage_adjusted_r"])
     result={}
-    for (ver,name),g in groups.items():
+    for (ver,profile,name),g in groups.items():
         n=len(g["gross"])
-        result[f"{ver}/{name}"]={"counts":dict(g["status"]),"direction_counts":dict(g["direction"]),"resolved_r_count":n,
+        result[f"{ver}/{profile}/{name}"]={"counts":dict(g["status"]),"direction_counts":dict(g["direction"]),"resolved_r_count":n,
             "mean_gross_r":mean(g["gross"]) if n else None,
             "mean_fee_slippage_adjusted_r":mean(g["adjusted"]) if g["adjusted"] else None,
             "cost_assumption_count":len(g["adjusted"]),"calibration":"insufficient_sample" if n<100 else "descriptive_only"}
