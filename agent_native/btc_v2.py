@@ -137,15 +137,19 @@ def check_plan(plan,side,horizon):
         raise ValueError("invalid entry/stop/T1 geometry")
     trigger=plan["trigger"]
     mode=trigger["type"]
-    if mode not in ("midpoint_touch","close_confirm"):
+    if mode not in ("midpoint_touch","close_confirm","confirm_retest"):
         raise ValueError("unsupported trigger")
-    if mode=="close_confirm":
+    if mode in ("close_confirm","confirm_retest"):
         zl,zh=map(price,trigger["zone"])
         if zl>zh:
             raise ValueError("invalid confirmation zone")
         level=price(trigger["close_level"])
         if not min(stop,target)<level<max(stop,target):
             raise ValueError("confirmation level outside plan boundaries")
+        if mode=="confirm_retest":
+            wait=trigger.get("max_wait_bars")
+            if isinstance(wait,bool) or not isinstance(wait,int) or not 1<=wait<=12:
+                raise ValueError("max_wait_bars must be integer 1..12")
     inv=plan.get("pre_entry_invalidation")
     if inv is not None:
         if inv["op"] not in ("above","below"):
@@ -250,6 +254,7 @@ def evaluate_plan(view,issued,rows,asof):
     stop,target=plan["stop"],plan["t1"]
     mode=plan["trigger"]["type"]
     confirmed=False
+    retest_waited=0
     touched=False
     entry=None
     fill_ts=None
@@ -267,7 +272,7 @@ def evaluate_plan(view,issued,rows,asof):
     for ts,o,h,l,c,v in data:
         hs=l<=stop if sign==1 else h>=stop
         ht=h>=target if sign==1 else l<=target
-        if entry is None and confirmed:
+        if entry is None and confirmed and mode=="close_confirm":
             confirmed=False
             if lo<=o<=hi:
                 entry,fill_ts=o,ts
@@ -275,7 +280,10 @@ def evaluate_plan(view,issued,rows,asof):
                 return {"status":"confirmation_entry_missed","ts":ts,"next_open":o}
         if entry is None:
             midpoint=mean((lo,hi))
-            if mode=="midpoint_touch" and l<=midpoint<=h:
+            retest_active=mode=="confirm_retest" and confirmed
+            if retest_active:
+                retest_waited+=1
+            if (mode=="midpoint_touch" or retest_active) and l<=midpoint<=h:
                 if hs or ht:
                     return {"status":"ambiguous_fill_bar","ts":ts}
                 # A pre-entry close rule cannot invalidate a previously filled touch
@@ -292,7 +300,11 @@ def evaluate_plan(view,issued,rows,asof):
             inv=plan.get("pre_entry_invalidation")
             if inv and ((c>inv["level"]) if inv["op"]=="above" else (c<inv["level"])):
                 return {"status":"invalidated_before_fill","ts":ts}
-            if mode=="close_confirm":
+            if retest_active:
+                if retest_waited>=plan["trigger"]["max_wait_bars"]:
+                    return {"status":"confirmation_retest_expired","ts":ts}
+                continue
+            if mode in ("close_confirm","confirm_retest"):
                 zl,zh=plan["trigger"]["zone"]
                 touched=touched or (l<=zh and h>=zl)
                 level=plan["trigger"]["close_level"]
@@ -529,6 +541,10 @@ def self_test():
     assert len(compact["frames"]["5m"]["rsi_recent"])==8
     assert compact["input_profile"]=="brief-v1"
     assert len(core.canonical(compact))<sum(len(core.canonical(packet(fixture,r))) for r in core.ROLES)
+    retest={**base,"plan":{**base["plan"],"trigger":{**base["plan"]["trigger"],"type":"confirm_retest","max_wait_bars":2}}}
+    retest_bars=[bars[0],[STEP,99,103,95,98,1],[2*STEP,98,106,95,104,1],[3*STEP,104,105,74,80,1]]
+    assert evaluate_plan(retest,0,retest_bars,4*STEP)["status"]=="t1"
+    assert evaluate_plan(retest,0,retest_bars[:2]+[[2*STEP,98,104,95,98,1]],3*STEP)["status"]=="confirmation_retest_expired"
     print("agent v2 self-test passed")
 
 
