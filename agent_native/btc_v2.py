@@ -411,7 +411,11 @@ def trigger_text(p):
         out="진입존 중간값 접촉"
     else:
         lo,hi=t["zone"]
-        out=f"{fmt(lo)}–{fmt(hi)} 접촉 후 5m 종가 {fmt(t['close_level'])} 방향 확인, 다음 5m 시가가 진입존 내부일 때만"
+        out=f"{fmt(lo)}–{fmt(hi)} 접촉 후 5m 종가 {fmt(t['close_level'])} 방향 확인"
+        if t["type"]=="confirm_retest":
+            out+=f", 이후 {t['max_wait_bars']}개 5m봉 이내 진입존 중간값 재접촉 시"
+        else:
+            out+=", 다음 5m 시가가 진입존 내부일 때만"
     inv=p.get("pre_entry_invalidation")
     if inv:
         out+=f"; 진입 전 5m 종가 {fmt(inv['level'])} {'상회' if inv['op']=='above' else '하회'} 시 폐기"
