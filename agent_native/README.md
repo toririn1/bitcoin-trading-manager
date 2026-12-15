@@ -1,121 +1,159 @@
-# Agent-native BTC research (prototype)
+# Agent-native BTC v2 (research / human reference)
 
-This additive, standalone experiment does not replace the existing dashboard,
-engine_v2, or account integration. Python 3.9+ standard library only. No LLM
-API, OAuth, API key, account access, trading, paid service, or persistent server.
-An agent with a Python runtime and public network access supplies the reasoning.
-No claim that any Dots/Muse runtime has been tested yet.
+Use **btc_v2.py** for new reports. btc_cli.py remains compatible with v1
+records and supplies the public data/indicator layer. Existing dashboard,
+engine_v2, main, and existing v1 records are not replaced.
 
-## Quick start
+Python 3.9+ standard library only. No LLM API, OAuth, paid feed, account access,
+orders or server. An agent supplies the reasoning. V1 ran successfully in
+the user's Dot (reported 2026-12-15); v2 needs a new runtime smoke test.
+
+## Agent runbook
+
+1. Run:
 ```sh
-python agent_native/btc_cli.py self-test
-python agent_native/btc_cli.py snapshot --out btc-snapshot.json
+python agent_native/btc_v2.py self-test
+python agent_native/btc_v2.py snapshot --out btc-snapshot.json
 ```
+Use fresh filenames. Read errors even if exit code 2. If ready=false, stop
+and report missing data. Never invent a live quote or fall back to fixtures.
+Server clock is sampled using request midpoint; offset and RTT are recorded.
+If unavailable, a narrow 2s future tolerance is used and warning recorded.
+Ticker max age at fetch is 60s; derivative snapshots 10min. Snapshot age
+starts at collection start, and recording must occur within 15 minutes.
+If analysis takes longer, refresh data and reassess before recording.
 
-Use a fresh filename on every run. Snapshot files and records are local runtime
-data: **do not commit them to this public repository**. Snapshot returns exit 2
-when essential data is unavailable, writes explicit error fields, and never
-substitutes synthetic data. Read the JSON even when the command exits 2.
-The public endpoint is OKX BTC-USDT-SWAP (see https://www.okx.com/docs-v5/en/).
-Bar alignment is UTC, not local exchange-day boundaries. Indicators use up to
-300 candles and a finite-history SMA seed; EMA200 can differ from a longer
-warmup. Price structure and gaps are derived only from completed candles.
-
-## Instructions for the agent
-
-1. Run self-test once and snapshot at each research session. Use the ticker
-   as an observed price, not an executable quote; check timestamps and errors.
-   If ready=false, report the missing inputs and stop rather than invent data.
-2. Read the same snapshot in six analytical roles independently of the other
-   roles' conclusions, as far as the environment allows. A single agent may
-   perform six passes, but do not claim six independently executed models.
-   Each role gives long/short/neutral/unavailable and concrete evidence
-   referencing the timeframe, values and timestamps. A role with insufficient
-   information must remain unavailable or neutral. No forced directional vote.
-3. Analyze the roles:
-   - ict_smc: confirmed swing breaks, liquidity hypotheses, three-candle FVG,
-     candidate retest zones. Distinguish actual prices from inferred liquidity;
-     wick touches alone are not confirmed BOS.
-   - wyckoff: trading range, relative volume, tests/springs/upthrusts; do not
-     assert a phase or institutional accumulation without enough evidence.
-   - elliott: propose a plausible count AND alternative or no valid count;
-     use actual confirmed pivots, calculate Fibonacci levels, distinguish
-     a valid wave count from a plausible one; state invalidation.
-   - momentum: RSI14 and MACD histogram, compare RSI at confirmed pivots
-     for divergence; distinguish hidden and regular divergence.
-   - trend: EMA20/50/200, confirmed higher highs/lows or lower highs/lows,
-     price location and multi-timeframe alignment. 5m is timing context only.
-   - derivatives: OI and funding snapshots only. Without time-series OI,
-     actual trade-stream CVD, liquidations or order book, do not infer them.
-     Direction may be unavailable/neutral. Explicitly label source limitations.
-4. Synthesize without counting correlated price-derived observations as
-   independent evidence. A majority is not a win probability. Explain the
-   main and counter scenario and what invalidates the research hypothesis.
-   A neutral view is a valid result. Keep M2, gold, DXY, bonds and other
-   macro levels out of default directional analysis. If separately requested,
-   flag major imminent economic events as risk context, with source/time;
-   never invent a calendar.
-5. For a directional research hypothesis, give an entry zone, stop and T1
-   based on actual structure. Supply a 1–72h horizon; no trade or leverage
-   recommendation. The score is an uncalibrated 0–100 research score, not a
-   probability. Return neutral when evidence/levels are not sufficient.
-6. Save the structured report below locally as btc-report.json, then run:
+2. For each role, read its separate packet:
 ```sh
-python agent_native/btc_cli.py record --snapshot btc-snapshot.json --report btc-report.json --dir local_agent_records
+python agent_native/btc_v2.py packet --snapshot btc-snapshot.json --role ict_smc
 ```
-   Code validates levels, directions, fields and snapshot freshness and
-   calculates gross R:R at the midpoint and both ends. Record contains the
-   snapshot, its hash, report, issue timestamp and metrics. Exclusive-create
-   prevents overwriting an identical file; hashes are local integrity aids,
-   not tamper-proof or independently timestamped evidence. Do not edit
-   historical records. If persistence is not available across agent sessions,
-   retain the file in an approved private persistent store; otherwise report
-   that longitudinal evaluation is unavailable. Never upload to this public repo.
+Repeat for wyckoff, elliott, momentum, trend, derivatives. Keep judgments
+separate before synthesis. These are distinct input views, not guaranteed
+independent model calls; do not exaggerate independence.
 
-## Report format
-Illustrative NEUTRAL schema only, not a market assessment. Replace evidence
-with actual snapshot evidence, not this placeholder text.
+- ICT/SMC: confirmed swing breaks, liquidity hypotheses, FVG, retest zones.
+  Do not equate wick touch with confirmed BOS.
+- Wyckoff: range, relative volume, tests/springs/upthrusts; phase and
+  institutional behavior are hypotheses, not observed facts.
+- Elliott: plausible count plus alternative, actual pivots and Fibonacci;
+  no valid count is acceptable.
+- Momentum: RSI/MACD, confirmed pivot divergence, timing vs direction.
+- Trend: EMA20/50/200, HH/HL or LH/LL, multi-timeframe alignment.
+- Derivatives: same-contract OI history in contracts/BTC/USD, settled
+  funding history, long/short account-count ratio. OI coin change is not
+  directional by itself, USD OI includes price movement, account ratios
+  are not position sizes. Do not invent CVD/actual liquidation history.
+
+Each view returns long/short/neutral/unavailable, score, horizon, evidence,
+invalidation and its own plan if independently supportable. Directional
+view without a valid plan must give no_plan_reason; never fabricate prices.
+Synthesize without double-counting correlated price evidence. Default
+directional analysis excludes M2/DXY/bonds/gold. Major upcoming economic
+events can be flagged as risk, only after checking a source and time;
+no fixed macro-to-BTC direction mapping.
+
+3. Save report locally following schema below. Record then print **compact
+report first**:
+```sh
+python agent_native/btc_v2.py record --snapshot btc-snapshot.json --report btc-report.json
+```
+Return the generated Korean summary to user without burying it beneath
+execution logs. Top: quote/time, overall direction, entry, SL, TP1, R:R,
+horizon, condition and invalidation. Next: six-view direction and price table,
+brief trigger conditions, risks, counter-scenario. Detailed evidence only
+after that or on request:
+```sh
+python agent_native/btc_v2.py render --record local_agent_records/HASH.json --detail
+```
+Display data errors that affect a conclusion. Scores are uncalibrated, not
+win probabilities. Direction is not a recommendation to enter immediately.
+
+## Report schema 2.0
+All JSON prices/scores/costs must be numbers. All seven views (combined +
+six roles) have direction, score, horizon_hours (1..72), evidence (nonempty
+strings), invalidation (text), plan (object or null). Combined additionally
+requires analysis_version="2.0", counter_scenario, risks, views. A directional
+view with null plan must provide no_plan_reason. Neutral/unavailable have
+null plan. Do not force consensus or trades.
+
+Example structure (synthetic, not current prices):
 ```json
 {
-  "direction": "neutral",
-  "score": 0,
-  "horizon_hours": 24,
-  "entry": null,
-  "stop": null,
-  "t1": null,
-  "rationale": "Insufficient evidence",
-  "invalidation": "Reassess when more evidence is available",
-  "views": {
-    "ict_smc": {"direction":"neutral","evidence":["Explain observed structure"]},
-    "wyckoff": {"direction":"neutral","evidence":["Explain observed volume"]},
-    "elliott": {"direction":"neutral","evidence":["Explain count uncertainty"]},
-    "momentum": {"direction":"neutral","evidence":["Explain momentum"]},
-    "trend": {"direction":"neutral","evidence":["Explain trend"]},
-    "derivatives": {"direction":"unavailable","evidence":["Explain missing history"]}
+  "analysis_version":"2.0",
+  "direction":"short",
+  "score":55,
+  "horizon_hours":24,
+  "evidence":["Example only"],
+  "invalidation":"Example invalidation",
+  "counter_scenario":"Example counter scenario",
+  "risks":["Example only"],
+  "plan":{
+    "entry":[100,110],
+    "stop":120,
+    "t1":75,
+    "trigger":{"type":"close_confirm","zone":[100,112],"close_level":108},
+    "pre_entry_invalidation":{"op":"above","level":115},
+    "costs":{"entry_bps":5,"exit_bps":5,"basis":"Hypothetical fee+slippage per side"}
+  },
+  "views":{
+    "ict_smc":{"direction":"neutral","score":0,"horizon_hours":24,"evidence":["Example"],"invalidation":"Reassess","plan":null},
+    "wyckoff":{"direction":"neutral","score":0,"horizon_hours":24,"evidence":["Example"],"invalidation":"Reassess","plan":null},
+    "elliott":{"direction":"neutral","score":0,"horizon_hours":24,"evidence":["Example"],"invalidation":"Reassess","plan":null},
+    "momentum":{"direction":"neutral","score":0,"horizon_hours":24,"evidence":["Example"],"invalidation":"Reassess","plan":null},
+    "trend":{"direction":"neutral","score":0,"horizon_hours":24,"evidence":["Example"],"invalidation":"Reassess","plan":null},
+    "derivatives":{"direction":"unavailable","score":0,"horizon_hours":24,"evidence":["Example"],"invalidation":"Reassess","plan":null}
   }
 }
 ```
 
-## Evaluate later
-```sh
-python agent_native/btc_cli.py evaluate --record local_agent_records/RECORD_HASH.json
-```
-Fetches public OKX 5m closed candles in the record's horizon (or accepts
-explicit offline candles via --candles and --asof-ms). Research-only midpoint
-touch model begins at the next full 5m bar after issue; the initial and final
-partial intervals are excluded. A target hit before entry is not a win.
-Simultaneous fill+exit and stop+target are ambiguous, not wins. Missing candles
-are data_gap, not an assumed outcome. Expired open positions are reported
-separately rather than silently counted as winners. No fees, funding,
-slippage, spread, actual fills, partial take profits or limit queue modeling.
-Do not report a reliable trading win rate from this prototype.
+## Trigger and evaluation contract
 
-## Remaining work
-- Actual end-to-end runtime smoke test against public OKX from each agent host.
-- Validate indicator outputs against known reference series; improve warmup.
-- OI/funding history and true trade-flow features; no fake CVD or liquidation.
-- Per-view independent entry/stop/target plans, evaluation and calibration.
-- Incremental persistent collection, aggregate outcomes and cost-aware replay
-  (reuse existing engine_v2 after confirming its dependencies in agent host).
-- Private persistence and optional scheduled operation, only with user approval.
-- No change to main; no order or account interface is added.
+Supported trigger types:
+- midpoint_touch: fixed midpoint price touch (no rejection confirmation).
+- close_confirm: after confirmation zone is touched, a completed **5m**
+  candle must close strictly above close_level for long or strictly below
+  for short. Only enter at the following 5m open if within entry zone;
+  otherwise confirmation_entry_missed, no chasing. Touch and confirmation
+  can occur in the same candle. Pre-entry stop/target or invalidation ends
+  the setup. Optional pre_entry_invalidation uses strict 5m close above/below.
+  Text invalidation is additional commentary, not machine-evaluated.
+  If a thesis needs 15m close, multi-target, more complex order flow or any
+  unsupported trigger, disclose it and don't claim automated verification.
+
+Stop and target bracket full entry range; gross R:R shown uses midpoint,
+actual modeled next-open R:R may differ. Cost model optional: estimated fee
+and slippage bps on entry/exit notionals, explicit basis. Funding not included;
+adjusted R is not actual net return. Never invent venue fees. If unknown use
+null costs. Never claim execution occurred.
+
+```sh
+python agent_native/btc_v2.py evaluate --record local_agent_records/HASH.json --out local_agent_records/outcome-HASH.json
+python agent_native/btc_v2.py summary local_agent_records/outcome-*.json
+```
+Evaluator retrieves closed 5m history, starts next full bar after issue and
+excludes partial last bar. Same-bar ambiguous fills/exits, targets before
+fill, no fill, gaps, expiry, invalidation and missing confirmation have
+distinct states. Expired open positions remain unresolved R, not wins.
+Offline --candles and --asof-ms supported; label offline data honestly.
+Direction outcome separately compares first full bar open and last full bar
+close at each view's horizon (not execution PnL). Summary counts statuses
+and reports resolved-only R, cost-adjusted R and denominators by version/role.
+Use latest evaluation per record; duplicates rejected. No auto-reweighting,
+no reliable win-rate claim from a small or selected sample. Old v1 records
+can still be evaluated under old midpoint-only semantics; not pooled with v2.
+
+## Data details / limits
+- BTC-USDT-SWAP, six UTC frames 5m to 1d. Up to roughly 600 closed candles
+  via pagination (target >=550); report shorter warmup explicitly. EMA seed
+  finite history. Pivot confirmation timestamps retained.
+- OKX REST docs: https://www.okx.com/docs-v5/en/ . OI and account ratio
+  histories hourly, up to 100 entries, conservative current-hour exclusion;
+  funding settled rates up to 40. Missing/stale series reported individually.
+  No complete market liquidation feed or trade-stream CVD.
+- Role packets reduce input overlap but underlying OHLCV is shared.
+- File hashes are local integrity aids, not external proof. Keep original
+  records unchanged in private persistent storage; never upload snapshots,
+  reports, outcomes or private data to this public repository.
+- V2 self-test exists but runtime verification pending. Cost-aware replay is
+  partial, funding and full execution semantics still missing. No scheduler,
+  no existing observer integration, no live trading or account permissions.
