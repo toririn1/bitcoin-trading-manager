@@ -17,7 +17,7 @@ STEP=paper.STEP
 def need(x,name):
     if not isinstance(x,str) or not x.strip():raise ValueError("missing "+name)
 
-def validate_view(v):
+def validate_view(v,c=paper.CONFIG):
     v2.check_next_hour(v["next_hour"])
     if v["direction"] not in v2.DIRECTIONS:raise ValueError("direction")
     if not 0<=v2.number(v["score"])<=100:raise ValueError("score")
@@ -28,17 +28,17 @@ def validate_view(v):
     if v.get("plan") is None:need(v["no_plan_reason"],"no_plan_reason")
     else:
         if v["direction"] not in ("long","short"):raise ValueError("directional plan required")
-        paper.validate_plan(v["plan"],v["direction"],v["horizon_hours"])
+        paper.validate_plan(v["plan"],v["direction"],v["horizon_hours"],c)
 
 def snapshot_check(snap,now):
     if snap.get("instrument")!=core.INST or not snap.get("ready") or snap.get("mode")!="live":raise ValueError("live ready snapshot required")
     if not 0<=now-snap.get("local_asof_ms",snap["asof_ms"])<=900000:raise ValueError("stale snapshot")
     if "ticker" not in snap["derivatives"]:raise ValueError("ticker required")
 
-def freeze(snap,role,view,now):
+def freeze(snap,role,view,now,config=paper.CONFIG):
     snapshot_check(snap,now)
     if role not in ROLES:raise ValueError("role")
-    validate_view(view)
+    validate_view(view,paper.config_checked(config))
     return {"schema":"v3-role","version":VERSION,"snapshot_sha256":core.digest(snap),"role":role,
             "frozen_at_ms":now,"view":view}
 
@@ -49,9 +49,9 @@ def assemble(snap,roles,combined,now,config=paper.CONFIG):
     digest=core.digest(snap)
     for r in roles:
         if r["schema"]!="v3-role" or r["version"]!=VERSION or r["snapshot_sha256"]!=digest or not snap.get("local_asof_ms",snap["asof_ms"])<=r["frozen_at_ms"]<=now:raise ValueError("role snapshot/time mismatch")
-        validate_view(r["view"])
+        validate_view(r["view"],config)
     if "views" in combined:raise ValueError("combined must not rewrite frozen views")
-    validate_view(combined)
+    validate_view(combined,config)
     outlook=combined["timeframe_outlook"]
     if set(outlook)!=set(("1h","4h","24h")):raise ValueError("three outlooks required")
     for x in outlook.values():
@@ -174,13 +174,13 @@ def self_test():
 def main():
     ap=argparse.ArgumentParser(description=__doc__);sub=ap.add_subparsers(dest="cmd",required=True)
     sub.add_parser("self-test")
-    f=sub.add_parser("freeze");f.add_argument("--snapshot",required=True);f.add_argument("--role",required=True,choices=ROLES);f.add_argument("--view",required=True);f.add_argument("--out",required=True)
+    f=sub.add_parser("freeze");f.add_argument("--snapshot",required=True);f.add_argument("--role",required=True,choices=ROLES);f.add_argument("--view",required=True);f.add_argument("--out",required=True);f.add_argument("--config")
     a=sub.add_parser("assemble");a.add_argument("--snapshot",required=True);a.add_argument("--roles",nargs="+",required=True);a.add_argument("--combined",required=True);a.add_argument("--dir",required=True);a.add_argument("--config")
     e=sub.add_parser("evaluate");e.add_argument("--dir",required=True);e.add_argument("--candles");e.add_argument("--cache");e.add_argument("--funding");e.add_argument("--asof-ms",type=int);e.add_argument("--out",required=True)
     g=sub.add_parser("render");g.add_argument("--record",required=True);g.add_argument("--evaluation")
     args=ap.parse_args()
     if args.cmd=="self-test":self_test()
-    elif args.cmd=="freeze":v2.write_new(args.out,freeze(core.read(args.snapshot),args.role,core.read(args.view),core.now_ms()))
+    elif args.cmd=="freeze":v2.write_new(args.out,freeze(core.read(args.snapshot),args.role,core.read(args.view),core.now_ms(),core.read(args.config) if args.config else paper.CONFIG))
     elif args.cmd=="assemble":
         rec=assemble(core.read(args.snapshot),[core.read(x) for x in args.roles],core.read(args.combined),core.now_ms(),core.read(args.config) if args.config else paper.CONFIG)
         print(save(rec,args.dir))
