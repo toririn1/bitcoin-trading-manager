@@ -50,8 +50,8 @@ def nonempty(value):
 
 
 def number(value):
-    if isinstance(value,bool):
-        raise ValueError("boolean is not a number")
+    if isinstance(value,bool) or not isinstance(value,(int,float)):
+        raise ValueError("JSON numeric value required")
     return core.finite(value)
 
 
@@ -249,6 +249,23 @@ def verify(rec):
         raise ValueError("record snapshot integrity mismatch")
 
 
+def directional_outcome(view,issued,rows,asof):
+    if view["direction"] not in ("long","short"):
+        return {"status":view["direction"]}
+    expiry=issued+view["horizon_hours"]*3600000
+    if asof<expiry:
+        return {"status":"pending"}
+    first=((issued+STEP-1)//STEP)*STEP
+    data=[r for r in rows if first<=r[0] and r[0]+STEP<=expiry]
+    if not data or [r[0] for r in data]!=list(range(first,expiry-STEP+1,STEP)):
+        return {"status":"data_gap"}
+    change=(data[-1][4]/data[0][1]-1)*100
+    signed=change if view["direction"]=="long" else -change
+    return {"status":"correct" if signed>0 else "incorrect" if signed<0 else "flat",
+            "market_return_pct":change,"reference_start":data[0][1],"reference_end":data[-1][4],
+            "note":"Full 5m bars, first open to final close; not execution PnL."}
+
+
 def evaluate_record(rec,asof,rows=None):
     verify(rec)
     if rec.get("schema")==1:
@@ -262,10 +279,11 @@ def evaluate_record(rec,asof,rows=None):
     if rows is None:
         maxh=max(v["horizon_hours"] for v in views.values())
         proxy={"issued_at_ms":rec["issued_at_ms"],"report":{"horizon_hours":maxh}}
-        rows=core.fetch_evaluation_candles(proxy,asof) if any(v.get("plan") for v in views.values()) else []
+        rows=core.fetch_evaluation_candles(proxy,asof) if any(v["direction"] in ("long","short") for v in views.values()) else []
     return {"schema":2,"analysis_version":rec["analysis_version"],"record_sha256":core.digest(rec),
             "evaluated_at_ms":asof,"data_source":"offline supplied or OKX closed 5m (see CLI metadata)",
-            "outcomes":{k:evaluate_plan(v,rec["issued_at_ms"],rows,asof) for k,v in views.items()}}
+            "outcomes":{k:{**evaluate_plan(v,rec["issued_at_ms"],rows,asof),
+                          "direction_outcome":directional_outcome(v,rec["issued_at_ms"],rows,asof)} for k,v in views.items()}}
 
 
 def fmt(x):
@@ -322,6 +340,11 @@ def render(rec,detail=False):
     for k in core.ROLES:
         v=r["views"][k]
         lines.append("| "+" | ".join([LABELS[k],DIRECTIONS[v["direction"]],*plan_cells(v,m[k])])+" |")
+    lines+=["","**기법별 진입 조건 (계획 있는 경우)**"]
+    for k in core.ROLES:
+        v=r["views"][k]
+        if v.get("plan"):
+            lines.append(f"- {LABELS[k]}: {trigger_text(v['plan'])}")
     lines+=["","**핵심 위험**: "+(" / ".join(r["risks"]) if r["risks"] else "보고된 항목 없음"),
             "**반대 시나리오**: "+r["counter_scenario"],
             "", "R:R은 중간값 기준 비용 전 수치. 점수는 승률이 아님. 각 기법은 동일 가격 데이터에 의존할 수 있음."]
@@ -349,8 +372,9 @@ def summary(documents):
             raise ValueError("duplicate record outcome: "+key)
         seen.add(key)
         for name,out in doc["outcomes"].items():
-            group=groups.setdefault((doc["analysis_version"],name),{"status":Counter(),"gross":[],"adjusted":[]})
+            group=groups.setdefault((doc["analysis_version"],name),{"status":Counter(),"direction":Counter(),"gross":[],"adjusted":[]})
             group["status"][out["status"]]+=1
+            group["direction"][out.get("direction_outcome",{}).get("status","unavailable")]+=1
             if "gross_r" in out:
                 group["gross"].append(out["gross_r"])
             if "fee_slippage_adjusted_r" in out:
@@ -358,7 +382,7 @@ def summary(documents):
     result={}
     for (ver,name),g in groups.items():
         n=len(g["gross"])
-        result[f"{ver}/{name}"]={"counts":dict(g["status"]),"resolved_r_count":n,
+        result[f"{ver}/{name}"]={"counts":dict(g["status"]),"direction_counts":dict(g["direction"]),"resolved_r_count":n,
             "mean_gross_r":mean(g["gross"]) if n else None,
             "mean_fee_slippage_adjusted_r":mean(g["adjusted"]) if g["adjusted"] else None,
             "cost_assumption_count":len(g["adjusted"]),"calibration":"insufficient_sample" if n<100 else "descriptive_only"}
@@ -381,6 +405,10 @@ def self_test():
     assert evaluate_plan(base,0,[[0,95,99,70,80,1]],STEP)["status"]=="target_before_fill"
     assert evaluate_plan(base,0,[bars[1]],2*STEP)["status"]=="data_gap"
     assert evaluate_plan(base,0,[bars[0],[STEP,105,121,74,100,1]],2*STEP)["status"]=="ambiguous_exit_bar"
+    assert directional_outcome(base,0,bars,3*STEP)["status"]=="pending"
+    flatbars=[[i*STEP,100,101,99,100,1] for i in range(12)]
+    assert directional_outcome(base,0,flatbars,12*STEP)["status"]=="flat"
+    assert directional_outcome(base,0,flatbars[:-1],12*STEP)["status"]=="data_gap"
     print("agent v2 self-test passed")
 
 
