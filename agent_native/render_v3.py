@@ -27,7 +27,7 @@ def plan_line(v,c):
     if pol["type"]=="trail_after_tp1":pt+=f" ({pol['distance_pct']}%)"
     inv=pl.get("pre_entry_invalidation")
     iv=f"; 진입 전 5분 종가 {p(inv['level'])} {'상회' if inv['op']=='above' else '하회'} 폐기" if inv else ""
-    return f"레버리지 {pl['leverage']}배 · 진입 {p(pl['entry'][0])}–{p(pl['entry'][1])} | SL {p(pl['stop'])} | TP {targets(pl)} | 순 R:R {rr} (전 목표 도달 가정)\n- 조건: {trigger(pl)}{iv}; {pt} · 레버리지 근거: {v2.cell(pl['leverage_reason'])}"
+    return f"레버리지 {pl['leverage']}배 · 목표 위험 {pl['risk_fraction']:.1%} · 진입 {p(pl['entry'][0])}–{p(pl['entry'][1])} | SL {p(pl['stop'])} | TP {targets(pl)} | 순 R:R {rr} (전 목표 도달 가정)\n- 조건: {trigger(pl)}{iv}; {pt} · 레버리지 근거: {v2.cell(pl['leverage_reason'])} · 위험 비중 근거: {v2.cell(pl['risk_reason'])}"
 def forecast(exp):
     rng=exp.get("close_range")
     return DIR[exp["direction"]]+(f" / {p(rng[0])}–{p(rng[1])}" if rng else " / 범위 유보")+" · "+exp["reason"]
@@ -40,10 +40,22 @@ def render(rec,account=None,score=None,role_accounts=None):
            plan_line(r,c),f"**무효화:** {r['invalidation']}",
            "**시간축:** "+" / ".join(f"{k} {DIR[r['timeframe_outlook'][k]['direction']]}" for k in ("1h","4h","24h")),
            "**1시간 전망:** "+forecast(r["next_hour"]),"",
-           "| 기법 | 방향/점수 | 레버리지 | 진입 | SL | TP (비중) | 순 R:R |","|---|---|---|---|---|---|---|"]
+           "| 기법 | 방향/점수 | 레버리지/위험 | 진입 | SL | TP (비중) | 순 R:R |","|---|---|---|---|---|---|---|"]
+    if r.get("plan"):
+        # A plan is a hypothetical reference, not an additional order.
+        capital=account["cash_realized_usdt"] if account else c["initial_usdt"]
+        z=paper.size_preview(r["plan"],r["direction"],c,capital)
+        if z["status"]=="ok":
+            line=(f"중앙값 기준 모의 규모: {z['qty_btc']:.6f} BTC · 명목 {p(z['notional_usdt'])} USDT · "
+                  f"필요 증거금 {p(z['margin_usdt'])} · 초기 SL 위험 {p(z['risk_usdt'])} USDT"
+                  +(" · 증거금 상한으로 규모 축소" if z["margin_capped"] else ""))
+            if account and (account["active"] or account["pending"]):line+=" · 기존 포지션/계획과 별개인 참고치"
+            if not account:line+=" · 초기 자본 가정"
+            lines.insert(4,line)
+        else:lines.insert(4,"모의 규모 산정 불가: "+z["status"])
     for k in core.ROLES:
         x=r["views"][k];pl=x.get("plan")
-        cells=[v2.LABELS[k],DIR[x["direction"]]+f" {x['score']}",str(pl["leverage"])+"배" if pl else "—",f"{p(pl['entry'][0])}–{p(pl['entry'][1])}" if pl else "—",p(pl["stop"]) if pl else "—",targets(pl) if pl else "—",rr_text(pl,x["direction"],c) if pl else "—"]
+        cells=[v2.LABELS[k],DIR[x["direction"]]+f" {x['score']}",f"{pl['leverage']}배 / {pl['risk_fraction']:.1%}" if pl else "—",f"{p(pl['entry'][0])}–{p(pl['entry'][1])}" if pl else "—",p(pl["stop"]) if pl else "—",targets(pl) if pl else "—",rr_text(pl,x["direction"],c) if pl else "—"]
         lines.append("| "+" | ".join(v2.cell(a) for a in cells)+" |")
     lines+=["","### 시장 판단",*["- "+x for x in r["evidence"]],"- 반대 시나리오: "+r["counter_scenario"],"- 위험: "+(" / ".join(r["risks"]) or "명시된 위험 없음")]
     for k in ("1h","4h","24h"):lines.append(f"- {k}: {r['timeframe_outlook'][k]['reason']}")
@@ -54,22 +66,22 @@ def render(rec,account=None,score=None,role_accounts=None):
                   f"- 유효 {x['horizon_hours']}h · 무효화: {x['invalidation']}",
                   "- 1h "+forecast(x["next_hour"]),"- "+plan_line(x,c)]
     lines+=["",f"### {c['initial_usdt']:,.0f} USDT 연구용 모의 계좌",
-            f"가정: 거래별 레버리지 선택 (1–{c['max_leverage']:g}배) · 거래당 위험 {c['risk_fraction']:.1%} · 증거금 상한 {c['max_margin_fraction']:.0%} · 편도 비용 수수료 {c['fee_rate']:.3%}, 슬리피지 {c['slippage_rate']:.3%}"]
+            f"가정: 거래별 레버리지 선택 (1–{c['max_leverage']:g}배) · 거래별 위험 선택 (상한 {c['max_risk_fraction']:.1%}) · 증거금 상한 {c['max_margin_fraction']:.0%} · 편도 비용 수수료 {c['fee_rate']:.3%}, 슬리피지 {c['slippage_rate']:.3%}"]
     if account:
-        lines += [f"평가 {v2.stamp(account['asof_ms'])} · 잔고 {p(account['cash_realized_usdt'])} · 평가자산 {p(account['equity_usdt'])} USDT",
-                  f"실현 {signed(account['realized_change_usdt'])} · 미실현 {signed(account['unrealized_usdt'])} · 누적 수수료 {p(account['total_fees_usdt'])} · 확인된 펀딩 {signed(account['known_funding_usdt'])} USDT",
+        lines += [f"평가 {v2.stamp(account['asof_ms'])} · 실현 기준 잔고 {p(account['cash_realized_usdt'])} · 평가자산 {p(account['equity_usdt'])} USDT",
+                  f"실현 변화 {signed(account['realized_change_usdt'])} · 미실현 {signed(account['unrealized_usdt'])} · 누적 수수료 {p(account['total_fees_usdt'])} · 확인된 펀딩 {signed(account['known_funding_usdt'])} USDT",
                   f"종료 {len(account['closed_trades'])}건 / 순수익 {account['wins']}건 · 종가 기준 최대 낙폭 {account['max_close_equity_drawdown_pct']:.2f}%"]
         a=account["active"];q=account["pending"]
         if a:
             lines.append(f"보유 {DIR[a['side']]} {a['id'][:12]} · 진입 {p(a['entry'])} · {a['leverage']}배 · 잔여 {a['remaining']:.6f}/{a['qty_btc']:.6f} BTC · SL {p(a['stop'])} · 남은 TP "+(" / ".join(f"{p(t['price'])} ({t['qty_btc']:.6f} BTC)" for t in a["targets"] if not t["hit"]) or "—"))
-            lines.append(f"포지션 기실현(비용·확인된 펀딩 포함) {signed(a['gross_usdt']-a['fees_usdt']+a['funding_usdt'])} USDT · 초기 위험 {p(a['planned_risk_usdt'])} USDT")
+            lines.append(f"포지션 기실현(비용·확인된 펀딩 포함) {signed(a['gross_usdt']-a['fees_usdt']+a['funding_usdt'])} USDT · 초기 위험 {p(a['planned_risk_usdt'])} USDT · 초기 증거금 {p(a['initial_margin_usdt'])} USDT")
         if q:lines.append(f"미체결 {DIR[q['side']]} {q['id'][:12]} · "+plan_line({"plan":q["plan"],"direction":q["side"]},c))
         if not a and not q:lines.append("기존 보유/대기 없음")
         if account["queued"]:lines.append("다음 완전한 5분봉 평가 대기: "+", ".join(x["id"][:12]+":"+ACTIONS[x["action"]] for x in account["queued"]))
         if account["closed_trades"]:
             t=account["closed_trades"][-1]
             lines.append(f"최근 종료 {t['id'][:12]} · {t['exit_reason']} · {signed(t['net_usdt'])} USDT / {t['net_r']:+.2f}R")
-        lines.append("펀딩 및 실제 청산가격 검증 불완전. 실거래 아님.")
+        lines.append("확인된 펀딩만 포함, 미확인 펀딩은 0으로 확정하지 않음. 강제청산은 근사. 실거래 아님.")
     else:lines.append("계좌 평가 미첨부 — 기존 포지션 없음으로 해석하지 않음.")
     review=r.get("reflection")
     if review:
