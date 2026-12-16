@@ -20,3 +20,4 @@ jobs:
           python3 agent_native/btc_v3.py self-test
           python3 agent_native/test_v3_integration.py
           python3 agent_native/btc_v3.py --help
+          python3 agent_native/benchmark_v3.py
