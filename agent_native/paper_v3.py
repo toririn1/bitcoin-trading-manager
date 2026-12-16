@@ -393,6 +393,24 @@ def self_test():
     try:validate_plan(rec(0,leverage=126)["report"]["plan"],"long",1)
     except ValueError:pass
     else:raise AssertionError("accepted leverage outside cap")
+    # 125x is selectable, not guaranteed compatible with every stop.
+    for side in ("long","short"):
+        r=rec(0,side=side,leverage=125,risk=.01)
+        p=r["report"]["plan"];p["entry"]=[100,100]
+        p["stop"]=99.9 if side=="long" else 100.1
+        p["targets"]=[{"price":101 if side=="long" else 99,"fraction":1.0}]
+        p["t1"]=p["targets"][0]["price"]
+        p["stop_policy"]={"type":"fixed"}
+        validate_plan(p,side,1)
+        preview=size_preview(p,side,CONFIG,10000)
+        assert preview["status"]=="ok"
+        assert preview["risk_usdt"]<=100.000001
+        assert preview["margin_usdt"]+preview["fee_usdt"]<=9500.000001
+        q=replay([r],[[0,100,100.05,99.95,100,1]],STEP)
+        assert q["active"]["leverage"]==125 and q["active"]["qty_btc"]==preview["qty_btc"]
+    try:validate_plan(rec(0,leverage=125)["report"]["plan"],"long",1)
+    except ValueError:pass
+    else:raise AssertionError("accepted wide stop beyond 125x liquidation proxy")
     b=rec(STEP)
     z=replay([a,b],rows[:2],2*STEP)
     assert z["event_counts"]["blocked_existing_position_or_order"]==1
