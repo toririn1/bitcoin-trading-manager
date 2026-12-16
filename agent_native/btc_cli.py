@@ -191,7 +191,7 @@ def history_rows(kind,asof):
             "oi_btc_change_pct":changes,"note":"OI coin units, account count ratio, or settled funding; not CVD or liquidation."}
 
 
-def snapshot():
+def snapshot(include_history=False):
     local_asof=now_ms()
     clock_warning=None
     try:
@@ -208,10 +208,14 @@ def snapshot():
                      "OI/funding histories are optional; no CVD or liquidation coverage."]}
     result["clock"]={"offset_ms":offset,"round_trip_ms":rtt,"error":clock_warning}
     result["local_asof_ms"]=local_asof
+    if include_history:
+        result["history"]={}
     for tf,(bar,step) in BARS.items():
         try:
             rows,warning=candle_history(bar,step,asof)
             result["frames"][tf]=features(rows,step,asof)
+            if include_history:
+                result["history"][tf]=rows
             result["frames"][tf]["ema200_warmup_bars"]=len(rows)-200
             if warning:
                 result["frames"][tf]["warmup_warning"]=warning
