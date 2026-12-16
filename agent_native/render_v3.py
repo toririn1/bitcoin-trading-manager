@@ -37,7 +37,7 @@ def render(rec,account=None,score=None,role_accounts=None):
     lines=[f"## BTC / USDT · {v2.stamp(tk['source_ts'])} 수집 · {v2.stamp(rec['issued_at_ms'])} 발행",
            f"**{DIR[r['direction']]} · {p(float(tk['last']))} USDT · {r['score']}/100 (미보정)**",
            f"**모의 계좌 행동: {ACTIONS[r['paper_action']]} · 가설 유효 {r['horizon_hours']}h**",
-           plan_line(r,c),f"**무효화:** {r['invalidation']}",
+           plan_line(r,c),f"**무효화:** {r['invalidation']}",f"모의 계좌 행동 근거: {r['paper_action_reason']}",
            "**시간축:** "+" / ".join(f"{k} {DIR[r['timeframe_outlook'][k]['direction']]}" for k in ("1h","4h","24h")),
            "**1시간 전망:** "+forecast(r["next_hour"]),"",
            "| 기법 | 방향/점수 | 레버리지/위험 | 진입 | SL | TP (비중) | 순 R:R |","|---|---|---|---|---|---|---|"]
@@ -59,6 +59,9 @@ def render(rec,account=None,score=None,role_accounts=None):
         lines.append("| "+" | ".join(v2.cell(a) for a in cells)+" |")
     lines+=["","### 시장 판단",*["- "+x for x in r["evidence"]],"- 반대 시나리오: "+r["counter_scenario"],"- 위험: "+(" / ".join(r["risks"]) or "명시된 위험 없음")]
     for k in ("1h","4h","24h"):lines.append(f"- {k}: {r['timeframe_outlook'][k]['reason']}")
+    lag=max(0,(rec["issued_at_ms"]+s.get("clock",{}).get("offset_ms",0)-tk["source_ts"])/1000)
+    lines.append(f"- 기준 시세: OKX BTC-USDT-SWAP, 발행 시점 기준 시세 경과 {lag:.0f}초")
+    if lag>180:lines.append("- 주의: 발행 시 기준 시세가 3분 이상 오래됨. 현재가와 진입 조건을 다시 확인해야 함.")
     lines+=["","### 기법별 근거와 실행 조건"]
     for k in core.ROLES:
         x=r["views"][k]
@@ -99,11 +102,16 @@ def render(rec,account=None,score=None,role_accounts=None):
             x=score["all"][k];b=x["matched_persistence"]
             lines.append(f"| {v2.LABELS[k]} | {x['correct']}/{x['scored']} | {x['abstentions']} | {b['baseline']}/{b['n']} |")
         n=score["nonoverlap"]["combined"];lines.append(f"비중첩 표본: 방향 {n['correct']}/{n['scored']} · 유보 {n['abstentions']} (중첩 표본과 별도)")
+        for k,x in score.get("long_horizons",{}).items():
+            lines.append(f"{k}: 방향 {x['correct']}/{x['scored']} · 유보 {x['abstentions']} · {x['status_counts']} (중첩 표본)")
+        same=a["same_width_price_baseline"];atr=a["matched_atr"]
+        lines.append(f"범위 비교: 동일 폭·현재가 중심 {same['hits']}/{same['n']} · ATR 기준 {atr['baseline']['hits']}/{atr['baseline']['n']} vs 분석 {atr['agent']['hits']}/{atr['agent']['n']} (동일 표본)")
     if role_accounts:
         lines+=["","기법별 독립 모의 계좌(실제 거래와 별도, 자동 신규 후보 규칙):"]
         for k in core.ROLES:
             x=role_accounts[k];lines.append(f"- {v2.LABELS[k]}: 평가 {p(x['equity_usdt'])} USDT / 종료 {x['closed_count']}건")
     lines += ["","### 데이터 제한",f"스냅샷 오류: {json.dumps(s.get('errors',{}),ensure_ascii=False)}",
               f"거래소 교차검증 오류: {json.dumps(s.get('cross_venue',{}).get('errors',{}),ensure_ascii=False)}",
+              f"추가 연구 데이터 오류: {json.dumps(s.get('research_features',{}).get('errors',{}),ensure_ascii=False)}",
               "연구용. 방향 점수는 승률 아님. 순 R:R은 모든 목표 도달 시 비용 가정 결과로 기대수익률 아님."]
     return "\n".join(lines)
