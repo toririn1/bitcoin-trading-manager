@@ -151,7 +151,7 @@ def cache_bars(path,start,asof):
         json.dump(rows,f,allow_nan=False,separators=(",",":"));f.flush();os.fsync(f.fileno())
     os.replace(tmp,path);return rows
 
-def role_accounts(records,bars,asof,config,funding):
+def role_accounts(records,bars,asof,config,funding,record_ids):
     """Separate capital per role; candidate rules identical, no six-way pooled exposure."""
     result={}
     # Preserve historical funding observations while deriving shadow-only role actions.
@@ -161,7 +161,8 @@ def role_accounts(records,bars,asof,config,funding):
             view=r["report"]["views"][k]
             rr={**r,"report":{**view,"paper_action":"new_plan" if view.get("plan") else "wait"}}
             derived.append(rr)
-        x=paper.replay(derived,bars,asof,config,funding)
+        ids={ts:core.digest({"source_record_id":ident,"role":k}) for ts,ident in record_ids.items()}
+        x=paper.replay(derived,bars,asof,config,funding,record_ids=ids)
         result[k]={"equity_usdt":x["equity_usdt"],"closed_count":len(x["closed_trades"]),
                    "wins":x["wins"],"realized_change_usdt":x["realized_change_usdt"],
                    "unrealized_usdt":x["unrealized_usdt"],"max_drawdown_pct":x["max_close_equity_drawdown_pct"],
@@ -173,9 +174,12 @@ def evaluate(records,bars,asof,funding=()):
     rs=[r for r in records if r["issued_at_ms"]<=asof]
     if not rs:raise ValueError("no issued records")
     config=rs[0]["account_config"]
-    return {"schema":"v3-evaluation","asof_ms":asof,"record_ids":[core.digest(r) for r in rs],
-            "account":paper.replay(rs,bars,asof,config,funding),"scorecard":scoring.scorecard(rs,bars,asof),
-            "role_accounts":role_accounts(rs,bars,asof,config,funding)}
+    ids={r["issued_at_ms"]:core.digest(r) for r in rs}
+    if len(ids)!=len(rs):raise ValueError("duplicate issuance timestamp")
+    return {"schema":"v3-evaluation","asof_ms":asof,"record_ids":list(ids.values()),
+            "account":paper.replay(rs,bars,asof,config,funding,record_ids=ids),
+            "scorecard":scoring.scorecard(rs,bars,asof,record_ids=ids),
+            "role_accounts":role_accounts(rs,bars,asof,config,funding,ids)}
 
 def self_test():
     paper.self_test()
