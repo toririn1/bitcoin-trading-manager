@@ -9,6 +9,8 @@ import btc_v2 as v2
 import paper_v3 as paper
 import score_v3 as scoring
 import render_v3 as renderer
+import market_v3 as market
+import cross_venue as cross
 
 VERSION="3.0"
 ROLES=tuple(core.ROLES)
@@ -33,7 +35,15 @@ def validate_view(v,c=paper.CONFIG):
 def snapshot_check(snap,now):
     if snap.get("instrument")!=core.INST or not snap.get("ready") or snap.get("mode")!="live":raise ValueError("live ready snapshot required")
     if not 0<=now-snap.get("local_asof_ms",snap["asof_ms"])<=900000:raise ValueError("stale snapshot")
-    if "ticker" not in snap["derivatives"]:raise ValueError("ticker required")
+    ticker=snap.get("derivatives",{}).get("ticker")
+    if not ticker:raise ValueError("ticker required")
+    v2.price(float(ticker["last"]))
+    offset=snap.get("clock",{}).get("offset_ms",0)
+    source=ticker["source_ts"]
+    if not -max(2000,(snap.get("clock",{}).get("round_trip_ms") or 0)//2+1000)<=now+offset-source<=900000:
+        raise ValueError("stale or future ticker at issuance")
+    if snap.get("market_profile")==market.PROFILE and not all(tf in snap["history"] and tf in snap["frames"] for tf in core.BARS):
+        raise ValueError("V3 snapshot missing required closed history")
 
 def freeze(snap,role,view,now,config=paper.CONFIG):
     snapshot_check(snap,now)
@@ -71,6 +81,7 @@ def assemble(snap,roles,combined,now,config=paper.CONFIG):
             raise ValueError("previous record reference")
     action=combined["paper_action"]
     if action not in paper.ACTIONS:raise ValueError("paper action")
+    need(combined["paper_action_reason"],"paper action reason")
     # A research plan and account execution permission are independent.
     if action in ("new_plan","replace_pending") and combined.get("plan") is None:raise ValueError("paper action requires a plan")
     if action in ("replace_pending","cancel_pending","exit_open"):
@@ -90,8 +101,24 @@ def verify(r):
 
 def save(r,root):
     root=Path(root);root.mkdir(parents=True,exist_ok=True)
+    if any(root.glob("*.json")):
+        previous=load_records(root)
+        if r["issued_at_ms"]<=previous[-1]["issued_at_ms"]:raise ValueError("new issuance must follow previous record")
+        if core.digest(r["account_config"])!=core.digest(previous[0]["account_config"]):raise ValueError("account config changed")
+        if r["report"].get("reflection",{}).get("previous_record_id")!=core.digest(previous[-1]):
+            raise ValueError("reflection must identify previous immutable record")
+    elif r["report"].get("reflection",{}).get("previous_record_id") is not None:
+        raise ValueError("first V3 record cannot refer to a prior V3 record")
     path=root/(core.digest(r)+".json")
-    v2.write_new(path,r);return path
+    # An interrupted write must not leave a half-written immutable JSON.
+    import tempfile
+    with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=root,suffix=".tmp",delete=False) as tmp:
+        temp=Path(tmp.name)
+        json.dump(r,tmp,ensure_ascii=False,indent=2,allow_nan=False)
+        tmp.flush();os.fsync(tmp.fileno())
+    try:os.link(temp,path)
+    finally:temp.unlink()
+    return path
 
 def load_records(root):
     records=[]
@@ -104,6 +131,7 @@ def load_records(root):
     if any(core.digest(r["account_config"])!=core.digest(records[0]["account_config"]) for r in records):raise ValueError("account config changed")
     for i,r in enumerate(records):
         review=r["report"].get("reflection")
+        if i and review is None:raise ValueError("missing reflection for continued run")
         if review is not None:
             expected=core.digest(records[i-1]) if i else None
             if review.get("previous_record_id")!=expected:raise ValueError("reflection references wrong preceding record")
@@ -151,12 +179,13 @@ def evaluate(records,bars,asof,funding=()):
 
 def self_test():
     paper.self_test()
+    market.self_test()
     ts=300*STEP
     snap={"instrument":core.INST,"ready":True,"mode":"live","asof_ms":ts,"local_asof_ms":ts,
           "derivatives":{"ticker":{"last":"100","source_ts":ts}},"frames":{"1h":{"closed_at":ts,"recent_ohlcv":[[0,100,102,98,100,1]],"atr14":3}}}
     view={"direction":"long","score":55,"horizon_hours":1,"evidence":["fixture"],"invalidation":"fixture","next_hour":{"direction":"long","close_range":[100,105],"reason":"fixture"},"plan":None,"no_plan_reason":"fixture"}
     roles=[freeze(snap,k,view,ts) for k in ROLES]
-    c={**view,"paper_action":"wait","timeframe_outlook":{k:{"direction":"long","reason":"fixture"} for k in ("1h","4h","24h")},"counter_scenario":"fixture","risks":[]}
+    c={**view,"paper_action":"wait","paper_action_reason":"fixture","timeframe_outlook":{k:{"direction":"long","reason":"fixture"} for k in ("1h","4h","24h")},"counter_scenario":"fixture","risks":[]}
     r=assemble(snap,roles,c,ts);verify(r)
     assert len(r["report"]["views"])==6 and "| 기법 |" in renderer.render(r)
     bars=[[ts+i*STEP,100,103,99,102,1] for i in range(12)]
@@ -174,12 +203,20 @@ def self_test():
 def main():
     ap=argparse.ArgumentParser(description=__doc__);sub=ap.add_subparsers(dest="cmd",required=True)
     sub.add_parser("self-test")
+    s=sub.add_parser("snapshot");s.add_argument("--out",required=True);s.add_argument("--venues",nargs="*",choices=cross.VENUES,default=[]);s.add_argument("--live-flow",action="store_true")
+    k=sub.add_parser("packet");k.add_argument("--snapshot",required=True);k.add_argument("--role",choices=ROLES);k.add_argument("--full",action="store_true")
     f=sub.add_parser("freeze");f.add_argument("--snapshot",required=True);f.add_argument("--role",required=True,choices=ROLES);f.add_argument("--view",required=True);f.add_argument("--out",required=True);f.add_argument("--config")
     a=sub.add_parser("assemble");a.add_argument("--snapshot",required=True);a.add_argument("--roles",nargs="+",required=True);a.add_argument("--combined",required=True);a.add_argument("--dir",required=True);a.add_argument("--config")
     e=sub.add_parser("evaluate");e.add_argument("--dir",required=True);e.add_argument("--candles");e.add_argument("--cache");e.add_argument("--funding");e.add_argument("--asof-ms",type=int);e.add_argument("--out",required=True)
     g=sub.add_parser("render");g.add_argument("--record",required=True);g.add_argument("--evaluation")
     args=ap.parse_args()
     if args.cmd=="self-test":self_test()
+    elif args.cmd=="snapshot":
+        snap=market.collect(args.venues,args.live_flow);v2.write_new(args.out,snap)
+        print(json.dumps({"ready":snap["ready"],"errors":snap["errors"],"path":args.out,"research_errors":snap.get("research_features",{}).get("errors",{}),"cross_errors":snap.get("cross_venue",{}).get("errors",{})},ensure_ascii=False))
+        if not snap["ready"]:sys.exit(2)
+    elif args.cmd=="packet":
+        print(json.dumps(market.packet(core.read(args.snapshot),args.role,args.full),ensure_ascii=False,allow_nan=False,separators=(",",":")))
     elif args.cmd=="freeze":v2.write_new(args.out,freeze(core.read(args.snapshot),args.role,core.read(args.view),core.now_ms(),core.read(args.config) if args.config else paper.CONFIG))
     elif args.cmd=="assemble":
         rec=assemble(core.read(args.snapshot),[core.read(x) for x in args.roles],core.read(args.combined),core.now_ms(),core.read(args.config) if args.config else paper.CONFIG)
