@@ -1,13 +1,19 @@
 """Prospective hourly scoring; abstention is not a flat-price forecast."""
 from collections import Counter
+from bisect import bisect_left
 from statistics import mean
 import btc_cli as core
 import paper_v3 as paper
 
 HOUR=3600000
+BANDS={1:.1,4:.2,24:.5}
 
-def direction(change):
-    return "long" if change>.1 else "short" if change<-.1 else "neutral"
+def bounds(start,hours=1):
+    first=((start+paper.STEP-1)//paper.STEP)*paper.STEP
+    return first,first+hours*HOUR
+
+def direction(change,band=.1):
+    return "long" if change>band else "short" if change<-band else "neutral"
 
 def interval(rng,end):
     if rng is None:return None
@@ -15,9 +21,10 @@ def interval(rng,end):
     return {"hit":lo<=end<=hi,"width":hi-lo,"miss_usd":max(lo-end,end-hi,0),
             "center_abs_error":abs((lo+hi)/2-end)}
 
-def checkpoint(r,rows,asof):
-    start=r["issued_at_ms"];cutoff=start+HOUR
-    out={"record_id":core.digest(r),"issued_at_ms":start,"due_ms":cutoff,"asof_ms":asof}
+def checkpoint(r,rows,asof,times=None):
+    start=r["issued_at_ms"];first,cutoff=bounds(start)
+    out={"record_id":core.digest(r),"issued_at_ms":start,"first_bar_ms":first,"due_ms":cutoff,"asof_ms":asof}
+    if times is not None:rows=rows[bisect_left(times,first):bisect_left(times,cutoff)]
     if asof<cutoff:return {**out,"status":"pending"}
     try:data=paper.checked_bars(rows,start,cutoff)
     except ValueError as e:return {**out,"status":"data_gap","reason":str(e)}
@@ -60,14 +67,35 @@ def summarize(items):
                    "matched_atr":{"agent":stats([a for a,b in pairs]),"baseline":stats([b for a,b in pairs])}}
     return result
 
+def long_checkpoint(r,rows,times,asof,hours):
+    start=r["issued_at_ms"];first,due=bounds(start,hours)
+    result={"record_id":core.digest(r),"issued_at_ms":start,"first_bar_ms":first,"due_ms":due,"horizon_hours":hours}
+    if asof<due:return {**result,"status":"pending"}
+    try:data=paper.checked_bars(rows[bisect_left(times,first):bisect_left(times,due)],first,due)
+    except ValueError as e:return {**result,"status":"data_gap","reason":str(e)}
+    if not data:return {**result,"status":"data_gap"}
+    change=100*(data[-1][4]/data[0][1]-1)
+    actual=direction(change,BANDS[hours]);pred=r["report"]["timeframe_outlook"][str(hours)+"h"]["direction"]
+    return {**result,"status":"complete","actual":actual,"forecast":pred,"change_pct":change,
+            "grade":"abstain" if pred=="unavailable" else "correct" if pred==actual else "incorrect"}
+
+def long_summary(docs):
+    counts=Counter(x["status"] for x in docs)
+    grades=Counter(x["grade"] for x in docs if x["status"]=="complete")
+    return {"status_counts":dict(counts),"correct":grades["correct"],"scored":grades["correct"]+grades["incorrect"],"abstentions":grades["abstain"],"checkpoints":docs}
+
 def scorecard(records,rows,asof):
-    docs=[checkpoint(r,rows,asof) for r in sorted(records,key=lambda x:x["issued_at_ms"])]
+    records=sorted(records,key=lambda x:x["issued_at_ms"])
+    times=[r[0] for r in rows]
+    if any(a>=b for a,b in zip(times,times[1:])):raise ValueError("unordered/duplicate evaluation bars")
+    docs=[checkpoint(r,rows,asof,times) for r in records]
     if len({x["record_id"] for x in docs})!=len(docs):raise ValueError("duplicate record")
     disjoint=[];last=-1
     for x in docs:
-        if x["issued_at_ms"]>=last:
+        if x["first_bar_ms"]>=last:
             last=x["due_ms"]
             if x["status"]=="complete":disjoint.append(x)
     return {"protocol":"hourly-v3.0","asof_ms":asof,"status_counts":dict(Counter(x["status"] for x in docs)),
             "all":summarize([x for x in docs if x["status"]=="complete"]),"nonoverlap":summarize(disjoint),"checkpoints":docs,
-            "note":"Unavailable abstains; neutral predicts +/-0.1% inclusive. Complete 5m candles only; overlapping samples not independent. ATR band is a heuristic, not calibrated coverage."}
+            "long_horizons":{str(h)+"h":long_summary([long_checkpoint(r,rows,times,asof,h) for r in records]) for h in (4,24)},
+            "note":"Unavailable abstains; neutral predicts +/-0.1% inclusive. First full 5m bar after issue + exact 60m; overlapping samples not independent. 4h/24h neutral bands +/-0.2%/0.5% are fixed heuristic definitions. ATR band is not calibrated coverage."}
