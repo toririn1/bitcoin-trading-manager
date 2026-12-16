@@ -257,8 +257,24 @@ def replay(records,rows,asof,config=CONFIG,extra_funding=()):
             amount=-active["sign"]*active["remaining"]*o*rates[ts]
             cash+=amount;funding_total+=amount;active["funding_usdt"]+=amount
             event("funding_proxy",ts,id=active["id"],rate=rates[ts],cash_flow_usdt=amount,mark_proxy=o)
-        if active and ts>=active["expiry_ms"]:
-            close_qty(o,active["remaining"],ts,"time_exit")
+        # Standing stop/target orders at the known opening price precede new
+        # discretionary actions. Only subsequent within-bar order is unknown.
+        if active:
+            p=active;s=p["sign"]
+            if s*(o-p["liquidation_proxy"])<=0:
+                event("liquidation_proxy_gap",ts,id=p["id"],note="last-trade proxy, not venue liquidation")
+                close_qty(o,p["remaining"],ts,"liquidation_proxy_exit")
+            elif s*(o-p["stop"])<=0:
+                close_qty(o,p["remaining"],ts,"stop")
+            elif ts>=p["expiry_ms"]:
+                close_qty(o,p["remaining"],ts,"time_exit")
+            else:
+                for t in p["targets"]:
+                    if not t["hit"] and s*(o-t["price"])>=0:
+                        t["hit"]=True
+                        # Do not assume price improvement on a resting target.
+                        close_qty(t["price"],min(t["qty_btc"],p["remaining"]),ts,"target")
+                        if not active:break
         if pending and ts+STEP>pending["expiry_ms"]:
             end_pending("expired_unfilled",ts)
         while i<len(records) and records[i]["issued_at_ms"]<=ts:
@@ -304,10 +320,7 @@ def replay(records,rows,asof,config=CONFIG,extra_funding=()):
                 p["mae_pct"]=min(p["mae_pct"],s*((l if s==1 else h)/p["entry"]-1)*100)
             hs=l<=stop if s==1 else h>=stop
             hits=[t for t in p["targets"] if not t["hit"] and (h>=t["price"] if s==1 else l<=t["price"])]
-            if s*(o-p["liquidation_proxy"])<=0 and (not just_filled or known_open):
-                event("liquidation_proxy_gap",ts,id=p["id"],note="last-trade proxy, not venue liquidation")
-                close_qty(o,p["remaining"],ts,"liquidation_proxy_exit")
-            elif hs:
+            if hs:
                 if hits:event("ambiguous_stop_target_stop_first",ts,id=p["id"])
                 gap_px=(min(o,stop) if s==1 else max(o,stop)) if not just_filled or known_open else stop
                 close_qty(gap_px,p["remaining"],ts,"stop")
@@ -347,9 +360,9 @@ def replay(records,rows,asof,config=CONFIG,extra_funding=()):
             "free_cash_proxy_usdt":cash-reserved,"total_fees_usdt":fees,"known_funding_usdt":funding_total,
             "funding_complete":False,"funding_note":"Known settlement rates only, last-trade opening price proxy; missing settlements/mark prices not verified. PnL is conditional on known funding.",
             "max_close_equity_drawdown_pct":100*drawdown,"closed_trades":trades,"wins":wins,
-            "active":active,"pending":pending,"queued":queued,"last_closed_price":last_mark,
+            "active":active,"pending":pending,"queued":queued,"last_closed_price":last_mark,"last_closed_at_ms":data[-1][0]+STEP if data else None,
             "event_counts":dict(Counter(x["type"] for x in events)),"events":events,"equity_curve":equity_curve,
-            "note":"Single isolated-style research position; no real orders. Intrabar ambiguity handled pessimistically; no exact venue mark liquidation, order book, queue or intrabar equity."}
+            "note":"Single isolated-style research position; no real orders. Known opening gap orders precede new actions. Unknown intrabar order uses pessimistic convention, not verified fills. Event timestamps denote candle boundaries, not exact exchange fill times. No exact venue mark liquidation, order book, queue or intrabar equity."}
 
 
 def self_test():
