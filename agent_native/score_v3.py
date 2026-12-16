@@ -21,9 +21,9 @@ def interval(rng,end):
     return {"hit":lo<=end<=hi,"width":hi-lo,"miss_usd":max(lo-end,end-hi,0),
             "center_abs_error":abs((lo+hi)/2-end)}
 
-def checkpoint(r,rows,asof,times=None):
+def checkpoint(r,rows,asof,times=None,record_id=None):
     start=r["issued_at_ms"];first,cutoff=bounds(start)
-    out={"record_id":core.digest(r),"issued_at_ms":start,"first_bar_ms":first,"due_ms":cutoff,"asof_ms":asof}
+    out={"record_id":record_id or core.digest(r),"issued_at_ms":start,"first_bar_ms":first,"due_ms":cutoff,"asof_ms":asof}
     if times is not None:rows=rows[bisect_left(times,first):bisect_left(times,cutoff)]
     if asof<cutoff:return {**out,"status":"pending"}
     try:data=paper.checked_bars(rows,start,cutoff)
@@ -67,9 +67,9 @@ def summarize(items):
                    "matched_atr":{"agent":stats([a for a,b in pairs]),"baseline":stats([b for a,b in pairs])}}
     return result
 
-def long_checkpoint(r,rows,times,asof,hours):
+def long_checkpoint(r,rows,times,asof,hours,record_id=None):
     start=r["issued_at_ms"];first,due=bounds(start,hours)
-    result={"record_id":core.digest(r),"issued_at_ms":start,"first_bar_ms":first,"due_ms":due,"horizon_hours":hours}
+    result={"record_id":record_id or core.digest(r),"issued_at_ms":start,"first_bar_ms":first,"due_ms":due,"horizon_hours":hours}
     if asof<due:return {**result,"status":"pending"}
     try:data=paper.checked_bars(rows[bisect_left(times,first):bisect_left(times,due)],first,due)
     except ValueError as e:return {**result,"status":"data_gap","reason":str(e)}
@@ -84,11 +84,13 @@ def long_summary(docs):
     grades=Counter(x["grade"] for x in docs if x["status"]=="complete")
     return {"status_counts":dict(counts),"correct":grades["correct"],"scored":grades["correct"]+grades["incorrect"],"abstentions":grades["abstain"],"checkpoints":docs}
 
-def scorecard(records,rows,asof):
+def scorecard(records,rows,asof,*,record_ids=None):
     records=sorted(records,key=lambda x:x["issued_at_ms"])
     times=[r[0] for r in rows]
     if any(a>=b for a,b in zip(times,times[1:])):raise ValueError("unordered/duplicate evaluation bars")
-    docs=[checkpoint(r,rows,asof,times) for r in records]
+    ids={r["issued_at_ms"]:core.digest(r) for r in records} if record_ids is None else record_ids
+    if len(ids)!=len(records) or set(ids)!={r["issued_at_ms"] for r in records}:raise ValueError("invalid score identities")
+    docs=[checkpoint(r,rows,asof,times,ids[r["issued_at_ms"]]) for r in records]
     if len({x["record_id"] for x in docs})!=len(docs):raise ValueError("duplicate record")
     disjoint=[];last=-1
     for x in docs:
@@ -97,5 +99,5 @@ def scorecard(records,rows,asof):
             if x["status"]=="complete":disjoint.append(x)
     return {"protocol":"hourly-v3.0","asof_ms":asof,"status_counts":dict(Counter(x["status"] for x in docs)),
             "all":summarize([x for x in docs if x["status"]=="complete"]),"nonoverlap":summarize(disjoint),"checkpoints":docs,
-            "long_horizons":{str(h)+"h":long_summary([long_checkpoint(r,rows,times,asof,h) for r in records]) for h in (4,24)},
+            "long_horizons":{str(h)+"h":long_summary([long_checkpoint(r,rows,times,asof,h,ids[r["issued_at_ms"]]) for r in records]) for h in (4,24)},
             "note":"Unavailable abstains; neutral predicts +/-0.1% inclusive. First full 5m bar after issue + exact 60m; overlapping samples not independent. 4h/24h neutral bands +/-0.2%/0.5% are fixed heuristic definitions. ATR band is not calibrated coverage."}
