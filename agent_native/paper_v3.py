@@ -10,7 +10,7 @@ import btc_cli as core
 import btc_v2 as v2
 
 STEP=300000
-CONFIG={"initial_usdt":10000.0,"max_risk_fraction":0.05,"max_leverage":10.0,
+CONFIG={"initial_usdt":10000.0,"max_risk_fraction":0.05,"max_leverage":125.0,
         "max_margin_fraction":0.95,"fee_rate":0.0005,"slippage_rate":0.0002,
         "qty_step_btc":0.0001,"maintenance_proxy_rate":0.005,
         "fee_basis":"OKX published Lv1 taker example 0.05%; all fills taker (not account-specific)",
@@ -26,7 +26,7 @@ def numeric(x):
 def config_checked(c):
     c=dict(c)
     for k,lo,hi in (("initial_usdt",1,1e9),("max_risk_fraction",.0001,1),
-                    ("max_leverage",1,100),("max_margin_fraction",.01,1),
+                    ("max_leverage",1,125),("max_margin_fraction",.01,1),
                     ("fee_rate",0,.01),("slippage_rate",0,.01),
                     ("qty_step_btc",.000001,1),("maintenance_proxy_rate",0,.1)):
         if not lo<=numeric(c[k])<=hi:raise ValueError("invalid config "+k)
@@ -390,7 +390,7 @@ def self_test():
     assert size_preview(a["report"]["plan"],"long",CONFIG,10000)["status"]=="ok"
     gap=replay([a],[[0,106,107,99,101,1]],STEP)
     assert gap["event_counts"]["target_before_fill"]==1 and not gap["active"]
-    try:validate_plan(rec(0,leverage=11)["report"]["plan"],"long",1)
+    try:validate_plan(rec(0,leverage=126)["report"]["plan"],"long",1)
     except ValueError:pass
     else:raise AssertionError("accepted leverage outside cap")
     b=rec(STEP)
