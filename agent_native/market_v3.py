@@ -39,7 +39,7 @@ def enriched(rows):
 def collect(venues=(),live_flow=False):
     snap=core.snapshot(include_history=True)
     snap["market_profile"]=PROFILE
-    if not all(tf in snap["frames"] for tf in core.BARS):
+    if not snap.get("ready") or not all(tf in snap["frames"] and tf in snap["history"] for tf in core.BARS):
         snap["ready"]=False
         return snap
     if venues:snap["cross_venue"]=cross.collect(snap,tuple(dict.fromkeys(venues)))
