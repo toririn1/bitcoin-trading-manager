@@ -173,7 +173,7 @@ def funding_events(records,extra=()):
     return found
 
 
-def replay(records,rows,asof,config=CONFIG,extra_funding=()):
+def replay(records,rows,asof,config=CONFIG,extra_funding=(),*,record_ids=None):
     c=config_checked(config)
     records=sorted(records,key=lambda r:r["issued_at_ms"])
     if not records:raise ValueError("no forecasts")
@@ -181,6 +181,9 @@ def replay(records,rows,asof,config=CONFIG,extra_funding=()):
         raise ValueError("paper account requires new schema-3 BTC records")
     if any(a["issued_at_ms"]>=b["issued_at_ms"] for a,b in zip(records,records[1:])) or records[-1]["issued_at_ms"]>asof:
         raise ValueError("record chronology")
+    ids={r["issued_at_ms"]:core.digest(r) for r in records} if record_ids is None else record_ids
+    if set(ids)!={r["issued_at_ms"] for r in records} or len(set(ids.values()))!=len(records):
+        raise ValueError("invalid replay identities")
     data=checked_bars(rows,records[0]["issued_at_ms"],asof)
     rates=funding_events(records,extra_funding)
     cash=c["initial_usdt"];active=None;pending=None
@@ -228,7 +231,7 @@ def replay(records,rows,asof,config=CONFIG,extra_funding=()):
         return True
     def accept(rec,ts,open_px):
         nonlocal pending
-        r=rec["report"];action=r["paper_action"];ident=core.digest(rec)
+        r=rec["report"];action=r["paper_action"];ident=ids[rec["issued_at_ms"]]
         target=r.get("paper_reference")
         if action in ("keep","wait"):
             return
@@ -349,7 +352,7 @@ def replay(records,rows,asof,config=CONFIG,extra_funding=()):
         eq=mark(cl);peak=max(peak,eq);drawdown=max(drawdown,(peak-eq)/peak if peak>0 else 0)
         equity_curve.append([ts+STEP,eq])
     # No execution using a partial/future bar. Recent records are queued.
-    queued=[{"id":core.digest(r),"issued_at_ms":r["issued_at_ms"],"action":r["report"]["paper_action"]} for r in records[i:]]
+    queued=[{"id":ids[r["issued_at_ms"]],"issued_at_ms":r["issued_at_ms"],"action":r["report"]["paper_action"]} for r in records[i:]]
     eq=mark(last_mark) if last_mark is not None else cash
     reserved=active["remaining"]*active["entry"]/active["leverage"] if active else 0
     open_pnl=eq-cash
